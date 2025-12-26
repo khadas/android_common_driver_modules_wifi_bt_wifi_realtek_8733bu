@@ -173,11 +173,15 @@ typedef enum _WAKEUP_REASON{
 	RX_DISASSOC						= 0x04,
 	RX_DEAUTH						= 0x08,
 	RX_ARP_REQUEST					= 0x09,
+	RX_EAPREQ_IDENTIFY			= 0x0B,
 	FW_DECISION_DISCONNECT			= 0x10,
 	RX_MAGIC_PKT					= 0x21,
 	RX_UNICAST_PKT					= 0x22,
 	RX_PATTERN_PKT					= 0x23,
 	RTD3_SSID_MATCH					= 0x24,
+	MDNS_RX_QUERY_PKT			= 0x2B,
+	MDNS_PASSTHRU_FORWARD_ALL		= 0x2C,
+	MDNS_PASSTHRU_LIST_MATCH		= 0x2D,
 	RX_REALWOW_V2_WAKEUP_PKT		= 0x30,
 	RX_REALWOW_V2_ACK_LOST			= 0x31,
 	ENABLE_FAIL_DMA_IDLE			= 0x40,
@@ -190,6 +194,12 @@ typedef enum _WAKEUP_REASON{
 	WOW_KEEPALIVE_WAKE 			= 0x61,
 	#endif/*CONFIG_WOW_KEEP_ALIVE_PATTERN*/
 	AP_OFFLOAD_WAKEUP				= 0x66,
+	NO_WAKE_RX_PAIRWISEKEY			= 0xB0,
+	NO_WAKE_RX_GTK				= 0xB1,
+	NO_WAKE_RX_DISASSOC			= 0xB2,
+	NO_WAKE_RX_DEAUTH			= 0xB3,
+	NO_WAKE_RX_EAPREQ_IDENTIFY		= 0xB4,
+	NO_WAKE_FW_DECISION_DISCONNECT		= 0xB5,
 	CLK_32K_UNLOCK					= 0xFD,
 	CLK_32K_LOCK					= 0xFE
 }WAKEUP_REASON;
@@ -280,7 +290,8 @@ void dump_chip_info(HAL_VERSION	ChipVersion);
 
 #define BAND_CAP_2G			BIT0
 #define BAND_CAP_5G			BIT1
-#define BAND_CAP_BIT_NUM	2
+#define BAND_CAP_6G			BIT2
+#define BAND_CAP_BIT_NUM	3
 
 #define BW_CAP_5M		BIT0
 #define BW_CAP_10M		BIT1
@@ -321,12 +332,11 @@ u8 hal_largest_bw(_adapter *adapter, u8 in_bw);
 
 bool hal_chk_wl_func(_adapter *adapter, u8 func);
 
-void hal_com_config_channel_plan(
+void hal_com_parse_channel_plan(
 		PADAPTER padapter,
-		char *hw_alpha2,
+		const char *hw_alpha2,
 		u8 hw_chplan,
-		char *sw_alpha2,
-		u8 sw_chplan,
+		u8 hw_chplan_6g,
 		BOOLEAN AutoLoadFail
 );
 
@@ -364,6 +374,7 @@ void rtw_dump_fw_info(void *sel, _adapter *adapter);
 void rtw_restore_hw_port_cfg(_adapter *adapter);
 void rtw_mi_set_mac_addr(_adapter *adapter);/*set mac addr when hal_init for all iface*/
 void rtw_hal_dump_macaddr(void *sel, _adapter *adapter);
+void rtw_hal_set_hw_macaddr(PADAPTER adapter, u8 *mac_addr);
 
 void rtw_init_hal_com_default_value(PADAPTER Adapter);
 
@@ -391,6 +402,7 @@ void rtw_sec_read_cam_ent(_adapter *adapter, u8 id, u8 *ctrl, u8 *mac, u8 *key);
 void rtw_sec_write_cam_ent(_adapter *adapter, u8 id, u16 ctrl, u8 *mac, u8 *key);
 void rtw_sec_clr_cam_ent(_adapter *adapter, u8 id);
 bool rtw_sec_read_cam_is_gk(_adapter *adapter, u8 id);
+u8 rtw_sec_search_camid(_adapter *adapter, u8 key_id, u8 is_gtk);
 
 u8 rtw_hal_rcr_check(_adapter *adapter, u32 check_bit);
 
@@ -435,6 +447,9 @@ u8 SetHwReg(PADAPTER padapter, u8 variable, u8 *val);
 void GetHwReg(PADAPTER padapter, u8 variable, u8 *val);
 void rtw_hal_check_rxfifo_full(_adapter *adapter);
 void rtw_hal_reqtxrpt(_adapter *padapter, u8 macid);
+struct sta_info *_rtw_tx_stat_get_ongoing_sta(_adapter *adapter, bool done, const char *caller);
+#define rtw_tx_stat_get_ongoing_sta(adapter, done) _rtw_tx_stat_get_ongoing_sta(adapter, done, __func__)
+int rtw_get_sta_tx_stat(_adapter *adapter, u8 mac_id, u8 *macaddr);
 
 u8 SetHalDefVar(_adapter *adapter, HAL_DEF_VARIABLE variable, void *value);
 u8 GetHalDefVar(_adapter *adapter, HAL_DEF_VARIABLE variable, void *value);
@@ -549,8 +564,10 @@ s8 rtw_hal_ch_sw_iqk_info_search(_adapter *padapter, u8 central_chnl, u8 bw_mode
 void rtw_hal_ch_sw_iqk_info_backup(_adapter *adapter);
 void rtw_hal_ch_sw_iqk_info_restore(_adapter *padapter, u8 ch_sw_use_case);
 
-#ifdef CONFIG_GPIO_WAKEUP
+#if defined(CONFIG_GPIO_WAKEUP) || defined(CONFIG_BCN_CNT)
 void rtw_hal_switch_gpio_wl_ctrl(_adapter *padapter, u8 index, u8 enable);
+#endif
+#ifdef CONFIG_GPIO_WAKEUP
 void rtw_hal_set_output_gpio(_adapter *padapter, u8 index, u8 outputval);
 void rtw_hal_set_input_gpio(_adapter *padapter, u8 index);
 #define GPIO_OUTPUT_LOW		0
@@ -567,6 +584,16 @@ void update_IOT_info(_adapter *padapter);
 #ifdef CONFIG_RTS_FULL_BW
 void rtw_set_rts_bw(_adapter *padapter);
 #endif/*CONFIG_RTS_FULL_BW*/
+
+enum ctrl_tx_bcn_reason {
+	CTRL_TX_BCN_BY_OTHERS		= 0,
+	CTRL_TX_BCN_BY_SCAN		= 1,
+	CTRL_TX_BCN_BY_JOIN		= 2,
+	CTRL_TX_BCN_BY_CORRECT_TSF	= 3,
+};
+
+void ResumeTxBeacon_with_reason(_adapter *padapter, enum ctrl_tx_bcn_reason reason);
+void StopTxBeacon_with_reason(_adapter *padapter,enum ctrl_tx_bcn_reason reason);
 
 void ResumeTxBeacon(_adapter *padapter);
 void StopTxBeacon(_adapter *padapter);
@@ -626,6 +653,12 @@ void rtw_dump_wow_pattern(void *sel, struct rtl_wow_pattern *pwow_pattern, u8 id
 void rtw_wow_pattern_read_cam_ent(_adapter *adapter, u8 id, struct  rtl_wow_pattern *context);
 #endif
 
+#ifdef CONFIG_PNO_SUPPORT
+struct pno_ssid;
+void rtw_hal_construct_ProbeReq(_adapter *padapter, u8 *pframe,
+                                u32 *pLength, struct pno_ssid *ssid);
+#endif
+
 struct rtw_ndp_info {
 	u8 enable:1;
 	u8 check_remote_ip:1; /* Need to Check Sender IP or not */
@@ -657,6 +690,7 @@ void rtw_dump_fifo(void *sel, _adapter *adapter, u8 fifo_sel, u32 fifo_addr, u32
 s32 rtw_hal_set_default_port_id_cmd(_adapter *adapter, u8 mac_id);
 s32 rtw_set_default_port_id(_adapter *adapter);
 s32 rtw_set_ps_rsvd_page(_adapter *adapter);
+struct _ADAPTER* rtw_select_and_set_dftport(struct _ADAPTER *adapter, bool is_connected);
 
 #define get_dft_portid(adapter) (adapter_to_dvobj(adapter)->dft.port_id)
 #define get_dft_macid(adapter) (adapter_to_dvobj(adapter)->dft.mac_id)
@@ -735,6 +769,19 @@ void rtw_leave_protsel_macsleep(_adapter *padapter);
 static inline void rtw_enter_protsel_macsleep(_adapter *padapter, u8 port_sel) {}
 static inline bool rtw_assert_protsel_macsleep(_adapter *padapter, u32 addr, u8 len) {return true; }
 static inline void rtw_leave_protsel_macsleep(_adapter *padapter) {}
+#endif
+
+#ifndef RTW_HALMAC
+void rtw_hal_init_sifs_backup(_adapter *adapter);
+#endif
+
+#ifdef DBG_FW_POLL
+s32 rtw_hal_h2c_test(_adapter *adapter);
+#endif
+
+#ifdef CONFIG_BCN_CNT
+void rtw_hal_set_rx_bcn_cnt(_adapter *adapter, u8 enable, u8 gpio_high_active, u8 gpio_input_en, u8 input_for_low);
+void rtw_hal_set_tx_bcn_cnt(_adapter *adapter, u8 enable, u8 gpio_high_active, u8 gpio_input_en, u8 input_for_low);
 #endif
 #endif /* __HAL_COMMON_H__ */
 

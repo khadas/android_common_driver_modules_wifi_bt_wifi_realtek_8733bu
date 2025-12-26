@@ -30,6 +30,22 @@ enum {
 #define MAX_VENDOR_REQ_CMD_SIZE	254		/* 8188cu SIE Support */
 #define MAX_USB_IO_CTL_SIZE		(MAX_VENDOR_REQ_CMD_SIZE + ALIGNMENT_UNIT)
 
+#ifdef CONFIG_RTW_IO_RECORDS
+void rtw_usb_io_records_dump_title(void *sel, bool tab);
+void rtw_usb_io_records_dump_value_by_seq(void *sel, bool tab, size_t seq);
+void rtw_usb_io_records_summary_dump(void *sel);
+void rtw_usb_io_records_claim_and_enable(struct dvobj_priv *d, bool enable);
+void rtw_usb_io_records_init(void);
+void rtw_usb_io_records_deinit(void);
+#define _io_records_dump_title(sel, tab) rtw_usb_io_records_dump_title(sel, tab)
+#define _io_records_dump_value_by_seq(sel, tab, seq) rtw_usb_io_records_dump_value_by_seq(sel, tab, seq)
+#define _io_records_summary_dump(sel) rtw_usb_io_records_summary_dump(sel)
+#define _io_records_claim_and_enable(d, enable) rtw_usb_io_records_claim_and_enable(d, enable)
+#else
+static inline void rtw_usb_io_records_init(void) {}
+static inline void rtw_usb_io_records_deinit(void) {}
+#endif /* CONFIG_RTW_IO_RECORDS */
+
 #ifdef PLATFORM_LINUX
 #include <usb_ops_linux.h>
 #endif /* PLATFORM_LINUX */
@@ -96,8 +112,6 @@ void usb_set_intf_ops(_adapter *padapter, struct _io_ops *pops);
 #ifdef CONFIG_RTL8723D
 void rtl8723du_set_hw_type(struct dvobj_priv *pdvobj);
 void rtl8723du_set_intf_ops(struct _io_ops *pops);
-void rtl8723du_recv_tasklet(void *priv);
-void rtl8723du_xmit_tasklet(void *priv);
 #ifdef CONFIG_SUPPORT_USB_INT
 void interrupt_handler_8723du(_adapter *padapter, u16 pkt_len, u8 *pbuf);
 #endif /* CONFIG_SUPPORT_USB_INT */
@@ -115,7 +129,6 @@ void interrupt_handler_8710bu(_adapter *padapter, u16 pkt_len, u8 *pbuf);
 
 #ifdef CONFIG_RTL8192F
 void rtl8192fu_set_hw_type(struct dvobj_priv *pdvobj);
-void rtl8192fu_xmit_tasklet(void *priv);
 #ifdef CONFIG_SUPPORT_USB_INT
 void rtl8192fu_interrupt_handler(_adapter *padapter, u16 pkt_len, u8 *pbuf);
 #endif /* CONFIG_SUPPORT_USB_INT */

@@ -174,14 +174,30 @@ static const struct btc_rf_para rf_para_tx_8733b[] = {
 				{0, 5, TRUE, 5},
 				{0, 7, TRUE, 5},
 				{0, 7, TRUE, 5},
-				{11, 8, TRUE, 7},  /* 18 for A2DP+RCU SDR*/
+				{7, 8, TRUE, 4}, /* 18 for PAN/OPP SDR */
+				{6, 10, TRUE, 4},
+				{5, 14, TRUE, 4},
+				{5, 14, TRUE, 4},
+				{7, 8, TRUE, 4}, /* 22 for PAN/OPP OFC */
+				{6, 10, TRUE, 4},
+				{5, 14, TRUE, 4},
+				{5, 14, TRUE, 4},
+				{11, 8, TRUE, 7},  /* 26 for A2DP+RCU SDR*/
 				{11, 8, TRUE, 7},
 				{7, 8, TRUE, 7},
 				{6, 8, TRUE, 7},
-				{0, 4, TRUE, 5},  /* 22 for A2DP+RCU OFC*/
+				{0, 4, TRUE, 5},  /* 30 for A2DP+RCU OFC*/
 				{0, 5, TRUE, 5},
 				{0, 7, TRUE, 5},
-				{0, 7, TRUE, 5} };
+				{0, 7, TRUE, 5},
+				{7, 8, TRUE, 4}, /* 34 for A2DP+PAN/OPP SDR */
+				{6, 10, TRUE, 4},
+				{5, 14, TRUE, 4},
+				{5, 14, TRUE, 4},
+				{7, 8, TRUE, 4}, /* 38 for A2DP+PAN/OPP OFC */
+				{6, 10, TRUE, 4},
+				{5, 14, TRUE, 4},
+				{5, 14, TRUE, 4} };
 
 static const struct btc_rf_para rf_para_rx_8733b[] = {
 				{0, 0, FALSE, 7},  /* for normal */
@@ -202,21 +218,37 @@ static const struct btc_rf_para rf_para_rx_8733b[] = {
 				{0, 5, TRUE, 7},
 				{0, 7, TRUE, 7},
 				{0, 7, TRUE, 7},
-				{11, 8, TRUE, 7},  /* 18 for A2DP+RCU SDR*/
+				{6, 9, TRUE, 5}, /* 18 for PAN/OPP SDR */
+				{4, 11, TRUE, 5},
+				{5, 14, TRUE, 5},
+				{5, 14, TRUE, 5},
+				{6, 9, TRUE, 5}, /* 22 for PAN/OPP OFC */
+				{4, 11, TRUE, 5},
+				{5, 14, TRUE, 5},
+				{5, 14, TRUE, 5},
+				{11, 8, TRUE, 7},  /* 26 for A2DP+RCU SDR*/
 				{11, 8, TRUE, 7},
 				{7, 8, TRUE, 7},
 				{6, 8, TRUE, 7},
-				{0, 4, TRUE, 7},  /* 22 for A2DP+RCU OFC*/
+				{0, 4, TRUE, 7},  /* 30 for A2DP+RCU OFC*/
 				{0, 5, TRUE, 7},
 				{0, 7, TRUE, 7},
-				{0, 7, TRUE, 7} };
+				{0, 7, TRUE, 7},
+				{6, 9, TRUE, 5}, /* 34 for A2DP+PAN/OPP SDR */
+				{4, 11, TRUE, 5},
+				{5, 14, TRUE, 5},
+				{5, 14, TRUE, 5},
+				{6, 9, TRUE, 5}, /* 38 for A2DP+PAN/OPP OFC */
+				{4, 11, TRUE, 5},
+				{5, 14, TRUE, 5},
+				{5, 14, TRUE, 5} };
 
 const struct btc_5g_afh_map afh_5g_8733b[] = { {0, 0, 0} };
 
 const struct btc_chip_para btc_chip_para_8733b = {
 	"8733b",				/*.chip_name */
-	20230616,				/*.para_ver_date */
-	0x0e,					/*.para_ver */
+	20241204,				/*.para_ver_date */
+	0x0f,					/*.para_ver */
 	0x0c,					/* bt_desired_ver */
 	0x1000c,				/* wl_desired_ver */
 	TRUE,					/* scbd_support */

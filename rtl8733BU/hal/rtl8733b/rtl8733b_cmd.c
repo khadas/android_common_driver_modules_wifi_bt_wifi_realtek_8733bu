@@ -114,7 +114,7 @@ void _rtl8733b_set_FwPwrMode_cmd(PADAPTER adapter, u8 psmode, u8 rfon_ctrl)
 	u8 h2c[RTW_HALMAC_H2C_MAX_SIZE] = {0};
 	u8 PowerState = 0, awake_intvl = 1, rlbm = 0;
 	u8 allQueueUAPSD = 0;
-	char *fw_psmode_str = "";
+	char *fw_psmode_str = "UNSPECIFIED";
 #ifdef CONFIG_P2P
 	struct wifidirect_info *wdinfo = &adapter->wdinfo;
 #endif /* CONFIG_P2P */
@@ -212,8 +212,6 @@ void _rtl8733b_set_FwPwrMode_cmd(PADAPTER adapter, u8 psmode, u8 rfon_ctrl)
 			fw_psmode_str = "LPS";
 		else if (mode == 2)
 			fw_psmode_str = "WMMPS";
-		else
-			fw_psmode_str = "UNSPECIFIED";
 
 		RTW_INFO(FUNC_ADPT_FMT": fw ps mode = %s, drv ps mode = %d, rlbm = %d ,"
 				    "smart_ps = %d, allQueueUAPSD = %d, PowerState = %d\n",
@@ -350,6 +348,108 @@ void rtl8733b_download_BTCoex_AP_mode_rsvd_page(PADAPTER adapter)
 }
 #endif /* CONFIG_BT_COEXIST */
 
+#ifdef CONFIG_P2P_PS
+void rtl8733b_set_p2p_ps_offload_cmd(_adapter *padapter, u8 p2p_ps_state)
+{
+	HAL_DATA_TYPE	*pHalData = GET_HAL_DATA(padapter);
+	struct pwrctrl_priv		*pwrpriv = adapter_to_pwrctl(padapter);
+	struct wifidirect_info	*pwdinfo = &(padapter->wdinfo);
+	struct P2P_PS_Offload_t	*p2p_ps_offload = (struct P2P_PS_Offload_t *)(&pHalData->p2p_ps_offload);
+	u8	i;
+#ifdef CONFIG_P2P_PS_NOA_USE_MACID_SLEEP
+	struct mlme_ext_priv	*pmlmeext = &padapter->mlmeextpriv;
+	struct mlme_ext_info	*pmlmeinfo = &(pmlmeext->mlmext_info);
+	WLAN_BSSID_EX		*cur_network = &(pmlmeinfo->network);
+	struct sta_priv 	*pstapriv = &padapter->stapriv;
+	struct sta_info 	*psta;
+
+	psta = rtw_get_stainfo(pstapriv, cur_network->MacAddress);
+	if (psta) {
+		p2p_ps_offload->p2p_macid = psta->cmn.mac_id;
+	} else {
+		if (p2p_ps_state != P2P_PS_DISABLE) {
+			RTW_ERR("%s , psta was NULL\n", __func__);
+			return;
+		}
+	}
+#endif /* CONFIG_P2P_PS_NOA_USE_MACID_SLEEP */
+
+	switch (p2p_ps_state) {
+	case P2P_PS_DISABLE:
+		RTW_INFO("P2P_PS_DISABLE\n");
+#ifdef CONFIG_P2P_PS_NOA_USE_MACID_SLEEP
+		_rtw_memset(p2p_ps_offload, 0, 2);
+#else
+		_rtw_memset(p2p_ps_offload, 0, 1);
+#endif
+		break;
+	case P2P_PS_ENABLE:
+		RTW_INFO("P2P_PS_ENABLE\n");
+		/* update CTWindow value. */
+		if (pwdinfo->ctwindow > 0) {
+			p2p_ps_offload->CTWindow_En = 1;
+			rtw_write8(padapter, REG_CTWND, pwdinfo->ctwindow);
+		}
+
+		/* hw only support 2 set of NoA */
+		for (i = 0 ; i < pwdinfo->noa_num ; i++) {
+			/* To control the register setting for which NOA */
+			rtw_write8(padapter, REG_TXCMD_NOA_SEL, (i << 4));
+			if (i == 0)
+				p2p_ps_offload->NoA0_En = 1;
+			else
+				p2p_ps_offload->NoA1_En = 1;
+
+			/* config P2P NoA Descriptor Register */
+			/* RTW_INFO("%s(): noa_duration = %x\n",__FUNCTION__,pwdinfo->noa_duration[i]); */
+			rtw_write32(padapter, REG_NOA_PARAM, pwdinfo->noa_duration[i]);
+
+			/* RTW_INFO("%s(): noa_interval = %x\n",__FUNCTION__,pwdinfo->noa_interval[i]); */
+			rtw_write32(padapter, REG_NOA_PARAM_1, pwdinfo->noa_interval[i]);
+
+			/* RTW_INFO("%s(): start_time = %x\n",__FUNCTION__,pwdinfo->noa_start_time[i]); */
+			rtw_write32(padapter, REG_NOA_PARAM_2, pwdinfo->noa_start_time[i]);
+
+			/* RTW_INFO("%s(): noa_count = %x\n",__FUNCTION__,pwdinfo->noa_count[i]); */
+			rtw_write8(padapter, REG_NOA_PARAM_3, pwdinfo->noa_count[i]);
+		}
+
+		if ((pwdinfo->opp_ps == 1) || (pwdinfo->noa_num > 0)) {
+			/* rst p2p circuit */
+			rtw_write8(padapter, REG_P2P_RST, BIT(0));
+
+			p2p_ps_offload->Offload_En = 1;
+
+			if (pwdinfo->role == P2P_ROLE_GO) {
+				p2p_ps_offload->role = 1;
+				p2p_ps_offload->AllStaSleep = 0;
+			} else {
+				p2p_ps_offload->role = 0;
+#ifdef CONFIG_P2P_PS_NOA_USE_MACID_SLEEP
+				p2p_ps_offload->disable_close_rf = 1;
+#endif /* CONFIG_P2P_PS_NOA_USE_MACID_SLEEP */
+			}
+
+			p2p_ps_offload->discovery = 0;
+		}
+		break;
+	case P2P_PS_SCAN:
+		RTW_INFO("P2P_PS_SCAN\n");
+		p2p_ps_offload->discovery = 1;
+		break;
+	case P2P_PS_SCAN_DONE:
+		RTW_INFO("P2P_PS_SCAN_DONE\n");
+		p2p_ps_offload->discovery = 0;
+		pwdinfo->p2p_ps_state = P2P_PS_ENABLE;
+		break;
+	default:
+		break;
+	}
+
+	rtl8733b_fillh2ccmd(padapter, SUB_CMD_ID_P2PPS, sizeof(*p2p_ps_offload), (u8 *)p2p_ps_offload);
+}
+#endif
+
 
 /*
  * Below functions are for C2H
@@ -377,44 +477,27 @@ C2HTxRPTHandler_8733b(
 		u8			CmdLen
 )
 {
-	_irqL	 irqL;
-	u8 macid = 0, IniRate = 0;
-	u16 TxOK = 0, TxFail = 0;
-	struct sta_priv	*pstapriv = &(GET_PRIMARY_ADAPTER(Adapter))->stapriv, *pstapriv_original = NULL;
-	u8 TxOK0 = 0, TxOK1 = 0;
-	u8 TxFail0 = 0, TxFail1 = 0;
-	struct sta_info *psta = NULL;
-	PADAPTER	adapter_ognl = NULL;
+	struct sta_info *psta = rtw_tx_stat_get_ongoing_sta(Adapter, false);
 
-	if(!pstapriv->gotc2h) {
-		RTW_WARN("%s,%d: No gotc2h!\n", __FUNCTION__, __LINE__);
-		return;
+	if (psta) {
+		u8 macid = 0, IniRate = 0;
+		u16 TxOK = 0, TxFail = 0;
+		u8 TxOK0 = 0, TxOK1 = 0;
+		u8 TxFail0 = 0, TxFail1 = 0;
+
+		macid = C2H_AP_REQ_TXRPT_GET_STA1_MACID(CmdBuf);
+		TxOK0 = C2H_AP_REQ_TXRPT_GET_TX_OK1_0(CmdBuf);
+		TxOK1 = C2H_AP_REQ_TXRPT_GET_TX_OK1_1(CmdBuf);
+		TxOK = (TxOK1 << 8) | TxOK0;
+		TxFail0 = C2H_AP_REQ_TXRPT_GET_TX_FAIL1_0(CmdBuf);
+		TxFail1 = C2H_AP_REQ_TXRPT_GET_TX_FAIL1_1(CmdBuf);
+		TxFail = (TxFail1 << 8) | TxFail0;
+		IniRate = C2H_AP_REQ_TXRPT_GET_INITIAL_RATE1(CmdBuf);
+
+		psta->sta_stats.tx_ok_cnt = TxOK;
+		psta->sta_stats.tx_fail_cnt = TxFail;
+		psta->sta_stats.tx_fail_cnt_sum += TxFail;
 	}
-	
-	adapter_ognl = rtw_get_iface_by_id(GET_PRIMARY_ADAPTER(Adapter), pstapriv->c2h_adapter_id);
-	if(!adapter_ognl) {
-		RTW_WARN("%s: No adapter!\n", __FUNCTION__);
-		return;
-	}
-
-	psta = rtw_get_stainfo(&adapter_ognl->stapriv, pstapriv->c2h_sta_mac);
-	if (!psta) {
-		RTW_WARN("%s: No corresponding sta_info!\n", __FUNCTION__);
-		return;
-	}
-
-	macid = C2H_AP_REQ_TXRPT_GET_STA1_MACID(CmdBuf);
-	TxOK0 = C2H_AP_REQ_TXRPT_GET_TX_OK1_0(CmdBuf);
-	TxOK1 = C2H_AP_REQ_TXRPT_GET_TX_OK1_1(CmdBuf);
-	TxOK = (TxOK1 << 8) | TxOK0;
-	TxFail0 = C2H_AP_REQ_TXRPT_GET_TX_FAIL1_0(CmdBuf);
-	TxFail1 = C2H_AP_REQ_TXRPT_GET_TX_FAIL1_1(CmdBuf);
-	TxFail = (TxFail1 << 8) | TxFail0;
-	IniRate = C2H_AP_REQ_TXRPT_GET_INITIAL_RATE1(CmdBuf);
-
-	psta->sta_stats.tx_ok_cnt = TxOK;
-	psta->sta_stats.tx_fail_cnt = TxFail;
-
 }
 
 static void
@@ -424,32 +507,14 @@ C2HSPC_STAT_8733b(
 		u8			CmdLen
 )
 {
-	_irqL	 irqL;
-	struct sta_priv *pstapriv = &(GET_PRIMARY_ADAPTER(Adapter))->stapriv;
-	struct sta_info *psta = NULL;
-	struct sta_info *pbcmc_stainfo = rtw_get_bcmc_stainfo(Adapter);
-	_list	*plist, *phead;
-	u8 idx = C2H_SPECIAL_STATISTICS_GET_STATISTICS_IDX(CmdBuf);
-	PADAPTER	adapter_ognl = NULL;
+	struct sta_info *psta = rtw_tx_stat_get_ongoing_sta(Adapter, true);
 
-	if(!pstapriv->gotc2h) {
-		RTW_WARN("%s, %d: No gotc2h!\n", __FUNCTION__, __LINE__);
-		return;
-	}
-	
-	adapter_ognl = rtw_get_iface_by_id(GET_PRIMARY_ADAPTER(Adapter), pstapriv->c2h_adapter_id);
-	if(!adapter_ognl) {
-		RTW_WARN("%s: No adapter!\n", __FUNCTION__);
-		return;
-	}
+	if (psta) {
+		u8 idx = C2H_SPECIAL_STATISTICS_GET_STATISTICS_IDX(CmdBuf);
 
-	psta = rtw_get_stainfo(&adapter_ognl->stapriv, pstapriv->c2h_sta_mac);
-	if (!psta) {
-		RTW_WARN("%s: No corresponding sta_info!\n", __FUNCTION__);
-		return;
+		psta->sta_stats.tx_retry_cnt = (C2H_SPECIAL_STATISTICS_GET_DATA3(CmdBuf) << 8) | C2H_SPECIAL_STATISTICS_GET_DATA2(CmdBuf);
+		psta->sta_stats.tx_retry_cnt_sum += psta->sta_stats.tx_retry_cnt;
 	}
-	psta->sta_stats.tx_retry_cnt = (C2H_SPECIAL_STATISTICS_GET_DATA3(CmdBuf) << 8) | C2H_SPECIAL_STATISTICS_GET_DATA2(CmdBuf);
-	rtw_sctx_done(&pstapriv->gotc2h);
 }
 #ifdef CONFIG_FW_HANDLE_TXBCN
 #define C2H_SUB_CMD_ID_FW_TBTT_RPT  0X23
@@ -634,6 +699,7 @@ void rtl8733b_c2h_handler_no_io(PADAPTER adapter, u8 *pbuf, u16 length)
 	case C2H_IQK_FINISH:
 	case C2H_MCC:
 	case C2H_BCN_EARLY_RPT:
+	case C2H_TX_PAUSE_RPT:
 	case C2H_LPS_STATUS_RPT:	
 	case C2H_EXTEND:
 		/* no I/O, process directly */

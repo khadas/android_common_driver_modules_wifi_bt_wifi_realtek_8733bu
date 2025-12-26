@@ -1,0 +1,13 @@
+diff --git a/rtl8733BU/os_dep/linux/ioctl_cfg80211.c b/rtl8733BU/os_dep/linux/ioctl_cfg80211.c
+index 22564ee..1356c71 100644
+--- a/rtl8733BU/os_dep/linux/ioctl_cfg80211.c
++++ b/rtl8733BU/os_dep/linux/ioctl_cfg80211.c
+@@ -192,7 +192,7 @@ u8 rtw_cfg80211_ch_switch_notify(_adapter *adapter, u8 ch, u8 bw, u8 offset,
+ 	u8 ret = _SUCCESS;
+ 
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 8, 0))
+-	struct cfg80211_chan_def chdef;
++	struct cfg80211_chan_def chdef = {0};
+ 
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)) || defined(CONFIG_ACK_5_15_LTS_KERNEL)
+ 	u16 punct_bitmap = 0; /*TBD*/

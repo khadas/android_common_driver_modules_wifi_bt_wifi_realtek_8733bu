@@ -336,12 +336,11 @@ static void Hal_EfuseParseBTCoexistInfo(PADAPTER adapter, u8 *map, u8 mapvalid)
 
 static void Hal_EfuseParseChnlPlan(PADAPTER adapter, u8 *map, u8 autoloadfail)
 {
-	hal_com_config_channel_plan(
+	hal_com_parse_channel_plan(
 		adapter,
 		map ? &map[EEPROM_COUNTRY_CODE_8733B] : NULL,
 		map ? map[EEPROM_ChannelPlan_8733B] : 0xFF,
-		adapter->registrypriv.alpha2,
-		adapter->registrypriv.channel_plan,
+		RTW_CHPLAN_6G_NULL,
 		autoloadfail
 	);
 }
@@ -687,10 +686,10 @@ u8 rtl8733b_read_efuse(PADAPTER adapter)
 	Hal_ReadUsbModeSwitch(adapter, efuse_map, valid);
 	hal_read_usb_pid_vid(adapter, efuse_map, valid);
 #endif /* CONFIG_USB_HCI */
-
-	/* set coex. ant info once efuse parsing is done */
-	rtw_btcoex_set_ant_info(adapter);
-
+	if (!rtw_mp_mode_check(adapter)) {
+		/* set coex. ant info once efuse parsing is done */
+		rtw_btcoex_set_ant_info(adapter);
+	}
 	hal_read_mac_hidden_rpt(adapter);
 	{
 		struct hal_spec_t *hal_spec = GET_HAL_SPEC(adapter);
@@ -870,7 +869,13 @@ static void xmit_status_check(PADAPTER p)
 		psrtpriv->self_dect_case = 4;
 		rtw_hal_sreset_reset(p);
 	}
-#ifdef CONFIG_USB_HCI
+
+/* 
+ * Empty xmitbuf doesn't mean tx hang.Sometimes
+ * Wi-Fi TX retry too many times will cause empty xmitbuf.
+ */
+#if 0
+//#ifdef CONFIG_USB_HCI
 	current_time = rtw_get_current_time();
 
 	if (0 == pxmitpriv->free_xmitbuf_cnt || 0 == pxmitpriv->free_xmit_extbuf_cnt) {
@@ -883,16 +888,17 @@ static void xmit_status_check(PADAPTER p)
 				diff_time = rtw_get_passing_time_ms(psrtpriv->last_tx_complete_time);
 				if (diff_time > 4000) {
 					RTW_INFO("%s tx hang %s\n", __FUNCTION__,
-						(rtw_odm_adaptivity_needed(p)) ? "ODM_BB_ADAPTIVITY" : "");
+						!adapter_to_rfctl(p)->adaptivity_en ? "" :
+							rtw_edcca_mode_str(rtw_get_edcca_mode(adapter_to_dvobj(p), hal->current_band_type)));
 
-					if (!rtw_odm_adaptivity_needed(p)) {
+					if (!adapter_to_rfctl(p)->adaptivity_en) {
 						psrtpriv->self_dect_tx_cnt++;
 						psrtpriv->self_dect_case = 1;
 						rtw_hal_sreset_reset(p);
+					}
 				}
 			}
 		}
-	}
 	}
 #endif /* CONFIG_USB_HCI */
 
@@ -1461,7 +1467,7 @@ static void hw_var_set_mlme_sitesurvey(PADAPTER adapter, u8 enable)
 		rtw_hal_rcr_set_chk_bssid(adapter, MLME_SCAN_ENTER);
 
 		if (rtw_mi_get_ap_num(adapter) || rtw_mi_get_mesh_num(adapter))
-			StopTxBeacon(adapter);
+			StopTxBeacon_with_reason(adapter, CTRL_TX_BCN_BY_SCAN);
 	} else {
 		/* sitesurvey done
 		 * 1. enable rx data frame
@@ -1476,7 +1482,7 @@ static void hw_var_set_mlme_sitesurvey(PADAPTER adapter, u8 enable)
 
 		#ifdef CONFIG_AP_MODE
 		if (rtw_mi_get_ap_num(adapter) || rtw_mi_get_mesh_num(adapter)) {
-			ResumeTxBeacon(adapter);
+			ResumeTxBeacon_with_reason(adapter, CTRL_TX_BCN_BY_SCAN);
 			rtw_mi_tx_beacon_hdl(adapter);
 		}
 		#endif
@@ -1501,7 +1507,7 @@ static void hw_var_set_mlme_join(PADAPTER adapter, u8 type)
 	if (type == 0) {
 		/* prepare to join */
 		if (rtw_mi_get_ap_num(adapter) || rtw_mi_get_mesh_num(adapter))
-			StopTxBeacon(adapter);
+			StopTxBeacon_with_reason(adapter, CTRL_TX_BCN_BY_JOIN);
 
 		/* enable to rx data frame.Accept all data frame */
 		rtw_write16(adapter, REG_RXFLTMAP2_8733B, 0xFFFF);
@@ -1532,7 +1538,7 @@ static void hw_var_set_mlme_join(PADAPTER adapter, u8 type)
 		rtw_iface_disable_tsf_update(adapter);
 
 		if (rtw_mi_get_ap_num(adapter) || rtw_mi_get_mesh_num(adapter)) {
-			ResumeTxBeacon(adapter);
+			ResumeTxBeacon_with_reason(adapter, CTRL_TX_BCN_BY_JOIN);
 
 			/* reset TSF 1/2 after resume_tx_beacon */
 			val8 = BIT_TSFTR_RST_8733B | BIT_TSFTR_CLI0_RST_8733B;
@@ -1551,7 +1557,7 @@ static void hw_var_set_mlme_join(PADAPTER adapter, u8 type)
 		}
 
 		if (rtw_mi_get_ap_num(adapter) || rtw_mi_get_mesh_num(adapter)) {
-			ResumeTxBeacon(adapter);
+			ResumeTxBeacon_with_reason(adapter, CTRL_TX_BCN_BY_JOIN);
 
 			/* reset TSF 1/2 after resume_tx_beacon */
 			rtw_write8(adapter, REG_DUAL_TSF_RST_8733B, BIT_TSFTR_RST_8733B | BIT_TSFTR_CLI0_RST_8733B);
@@ -1942,6 +1948,11 @@ static void hw_var_ap_port_switch(_adapter *adapter, u8 mode)
 	u8 ap_nums = 0;
 	_adapter *if_port0 = NULL;
 	int i;
+#ifdef CONFIG_BCN_CNT
+	_adapter *sta_iface = NULL;
+	struct sta_info *sta = NULL;
+	u8 enable =1;
+#endif
 
 	RTW_INFO(ADPT_FMT ": hw_port(%d) will set mode to %d\n", ADPT_ARG(adapter), hw_port, mode);
 #if 0
@@ -1983,6 +1994,23 @@ static void hw_var_ap_port_switch(_adapter *adapter, u8 mode)
 	/* if_port0 switch to hw_port */
 	hw_port_reconfig(adapter, if_port0);
 	RTW_INFO(ADPT_FMT ": Cfg SoftAP mode to hw_port(%d) done\n", ADPT_ARG(adapter), adapter->hw_port);
+
+#ifdef CONFIG_BCN_CNT
+	if (rtw_mi_get_assoced_sta_num(adapter) > 0) {
+		for (i = 0; i < dvobj->iface_nums; i++) {
+			sta_iface = dvobj->padapters[i];
+			if(sta_iface->is_first_ld_sta)
+				break;
+		}
+		sta = rtw_get_stainfo(&sta_iface->stapriv, get_bssid(&sta_iface->mlmepriv));
+		if (sta) {
+#ifdef CONFIG_FW_MULTI_PORT_SUPPORT
+			rtw_hal_set_default_port_id_cmd(sta_iface, sta->cmn.mac_id);
+#endif
+			rtw_hal_set_hwreg(sta_iface, HW_VAR_RX_BCN_CNT, &enable);
+		}
+	}
+#endif
 
 }
 #endif
@@ -2048,11 +2076,11 @@ u8 rtl8733b_sethwreg(PADAPTER adapter, u8 variable, u8 *val)
 
 	case HW_VAR_RESP_SIFS:
 		/* RESP_SIFS for CCK */
-		rtw_write8(adapter, REG_RESP_SIFS_CCK_8733B, val[0]);
-		rtw_write8(adapter, REG_RESP_SIFS_CCK_8733B + 1, val[1]);
+		rtw_write8(adapter, REG_RESP_SIFS_CCK_8733B, 0x08);
+		rtw_write8(adapter, REG_RESP_SIFS_CCK_8733B + 1, 0x08);
 		/* RESP_SIFS for OFDM */
-		rtw_write8(adapter, REG_RESP_SIFS_OFDM_8733B, val[2]);
-		rtw_write8(adapter, REG_RESP_SIFS_OFDM_8733B + 1, val[3]);
+		rtw_write8(adapter, REG_RESP_SIFS_OFDM_8733B, 0x0a);
+		rtw_write8(adapter, REG_RESP_SIFS_OFDM_8733B + 1, 0x0a);
 		break;
 
 	case HW_VAR_ACK_PREAMBLE:
@@ -2171,7 +2199,9 @@ u8 rtl8733b_sethwreg(PADAPTER adapter, u8 variable, u8 *val)
 		if (*val == P2P_PS_ENABLE)
 			rtw_set_default_port_id(adapter);
 		#endif
-		rtw_set_p2p_ps_offload_cmd(adapter, *val);
+		/* 8733B HW do not support send_h2c_pkt */
+		/* rtw_set_p2p_ps_offload_cmd(adapter, *val); */
+		rtl8733b_set_p2p_ps_offload_cmd(adapter, *val);
 		break;
 #endif /* CONFIG_P2P_PS */
 /*
@@ -2217,6 +2247,7 @@ u8 rtl8733b_sethwreg(PADAPTER adapter, u8 variable, u8 *val)
 					break;
 
 				RTW_INFO("[HW_VAR_FIFO_CLEARN_UP] val=%x times:%d\n", val32, trycnt);
+				rtw_yield_os();
 			} while (--trycnt);
 			if (trycnt == 0)
 				RTW_INFO("[HW_VAR_FIFO_CLEARN_UP] Stop RX DMA failed!\n");
@@ -2339,7 +2370,6 @@ u8 rtl8733b_sethwreg(PADAPTER adapter, u8 variable, u8 *val)
 	case HW_VAR_TX_RPT_MAX_MACID:
 	case HW_VAR_CHK_HI_QUEUE_EMPTY:
 	case HW_VAR_AMPDU_MAX_TIME:
-	case HW_VAR_WIRELESS_MODE:
 	case HW_VAR_USB_MODE:
 		break;
 */
@@ -2435,6 +2465,29 @@ u8 rtl8733b_sethwreg(PADAPTER adapter, u8 variable, u8 *val)
 		rtw_dyn_soml_para_set(adapter, 4, 20, 1, 0);
 #endif
 		break;
+
+#ifdef CONFIG_BCN_CNT
+	case HW_VAR_RX_BCN_CNT: {
+		u8 enable = *val;
+		u8 gpio_high_active = 0;
+		u8 gpio_input_en = 0;
+		u8 input_for_low = 0;
+
+		rtw_hal_switch_gpio_wl_ctrl(adapter, BCN_CNT_GPIO_IDX, enable);
+		rtw_hal_set_rx_bcn_cnt(adapter, enable, gpio_high_active, gpio_input_en, input_for_low);
+	}
+		break;
+	case HW_VAR_TX_BCN_CNT: {
+		u8 enable = *val;
+		u8 gpio_high_active = 0;
+		u8 gpio_input_en = 0;
+		u8 input_for_low = 0;
+
+		rtw_hal_switch_gpio_wl_ctrl(adapter, BCN_CNT_GPIO_IDX, enable);
+		rtw_hal_set_tx_bcn_cnt(adapter, enable, gpio_high_active, gpio_input_en, input_for_low);
+	}
+		break;
+#endif
 
 	default:
 		ret = SetHwReg(adapter, variable, val);
@@ -2553,14 +2606,19 @@ static void hw_check_bb_state_machine(PADAPTER padapter)
 
 static void hw_dump_bb_rx_cnt(PADAPTER padapter)
 {
-	u32 bb_cca_cck, bb_cca_ofdm;
+	u32 bb_cck_cca_cnt, bb_cck_cca_time;
+	u32 bb_ofdm_cca;
 	u32 bb_cck_ok, bb_ofdm_ok, bb_ht_ok, bb_vht_ok;
 	u32 bb_cck_err, bb_ofdm_err, bb_ht_err, bb_vht_err;
+	s8 igi_path_a = 0, igi_path_b = 0;
+	u32 fa_cnt = 0;
 
-	bb_cca_cck = rtw_read16(padapter, 0x2c08);
-	bb_cca_ofdm = rtw_read16(padapter, 0x2c08+2);
-	bb_cck_ok = rtw_read16(padapter, 0x2c04);
-	bb_cck_err = rtw_read16(padapter, 0x2c04+2);
+	bb_cck_cca_cnt = rtw_read16(padapter, 0x2aa0);
+	bb_cck_cca_time = rtw_read16(padapter, 0x2aa0+2);
+	bb_ofdm_cca = rtw_read16(padapter, 0x2c08+2);
+
+	bb_cck_ok = rtw_read16(padapter, 0x2aac);
+	bb_cck_err = rtw_read16(padapter, 0x2aac+2);
 	bb_ofdm_ok = rtw_read16(padapter, 0x2c14);
 	bb_ofdm_err = rtw_read16(padapter, 0x2c14+2);
 	bb_ht_ok = rtw_read16(padapter, 0x2c10);
@@ -2568,24 +2626,36 @@ static void hw_dump_bb_rx_cnt(PADAPTER padapter)
 	bb_vht_ok = rtw_read16(padapter, 0x2c0c);
 	bb_vht_err = rtw_read16(padapter, 0x2c0c+2);
 
-	RTW_INFO("BB CCA counter: cck=%u, ofdm=%u\n", bb_cca_cck, bb_cca_ofdm);
-	RTW_INFO("BB RX OK counter: cck=%u, ofdm=%u, ht=%u, vht=%u\n", bb_cck_ok, bb_ofdm_ok, bb_ht_ok, bb_vht_ok);
-	RTW_INFO("BB RX ERR counter: cck=%u, ofdm=%u, ht=%u, vht=%u\n", bb_cck_err, bb_ofdm_err, bb_ht_err, bb_vht_err);
+	RTW_INFO("BB cck CCA count=%u, cck CCA time=%u\n",
+		bb_cck_cca_cnt, bb_cck_cca_time);
+	RTW_INFO("BB CCA counter: ofdm=%u\n", bb_ofdm_cca);
+
+	RTW_INFO("BB RX OK counter: cck=%u, ofdm=%u, ht=%u, vht=%u\n",
+		bb_cck_ok, bb_ofdm_ok, bb_ht_ok, bb_vht_ok);
+	RTW_INFO("BB RX ERR counter: cck=%u, ofdm=%u, ht=%u, vht=%u\n",
+		bb_cck_err, bb_ofdm_err, bb_ht_err, bb_vht_err);
+
+	fa_cnt = rtw_phydm_get_phy_cnt(padapter, FA_TOTAL);
+	igi_path_a = rtw_read16(padapter, 0x1d70) & 0xff;
+	igi_path_b = rtw_read16(padapter, 0x1d70) >> 8;
+	RTW_INFO("BB current IGI REG pathA = 0x%02x, pathB = 0x%02x, fa_cnt=%d\n",
+		igi_path_a, igi_path_b, fa_cnt);
 }
 
 static void hw_dump_bb_tx_cnt(PADAPTER padapter)
 {
 	/* TX_EN: signal which MAC to BB,  TX_ON: signal which BB to RF, don't know TX success or not */
-	RTW_INFO("BB OFDM TX_EN = %u TX_ON = %u\n", rtw_read16(padapter, 0x2de0), rtw_read16(padapter, 0x2de2));
-	RTW_INFO("BB CCK TX_EN = %u TX_ON = %u\n", rtw_read16(padapter, 0x2de4), rtw_read16(padapter, 0x2de6));
+	RTW_INFO("BB OFDM TX_EN = %u TX_ON = %u\n",
+		rtw_read16(padapter, 0x2de0), rtw_read16(padapter, 0x2de2));
+	RTW_INFO("BB CCK TX_EN = %u TX_ON = %u\n",
+		rtw_read16(padapter, 0x2de4), rtw_read16(padapter, 0x2de6));
 }
 
-static void hw_dump_mac_cr(PADAPTER padapter)
+static void hw_dump_mac_tx_and_cr(PADAPTER padapter)
 {
 	u32 mac_st, mac_st_setting;
 
 	RTW_INFO("MAC TOP : 0x100 = 0x%x\n", rtw_read32(padapter, 0x100));
-
 #if 0
 	rtw_write8(padapter, 0x3a, 0xb9);
 	rtw_write8(padapter, 0xf6, 0x1);
@@ -2604,11 +2674,14 @@ static void hw_dump_mac_cr(PADAPTER padapter)
 	RTW_INFO("MAC LBK_DLY : 0x660 = 0x%x\n", rtw_read32(padapter, 0x660));
 #endif
 
+	RTW_INFO("MAC - TX RQPN_CTRL_HLPQ : 0x200 = 0x%08x\n", rtw_read32(padapter, 0x200));
 	RTW_INFO("MAC - TX FIFO HPQ_AVAL_PG = %u\n", rtw_read8(padapter, 0x204));
 	RTW_INFO("MAC - TX FIFO LPQ_AVAL_PG = %u\n", rtw_read8(padapter, 0x205));
 	RTW_INFO("MAC - TX FIFO PUBQ_AVAL_PG = %u\n", rtw_read8(padapter, 0x206));
 	RTW_INFO("MAC - TX FIFO TXPKTNUM = %u\n", rtw_read8(padapter, 0x207));
-	RTW_INFO("MAC - RX FIFO Read/write pointer : 0x11c = 0x%x\n", rtw_read32(padapter, 0x11c));
+	RTW_INFO("MAC - RXPKT_NUM : 0x284 = 0x%08x\n", rtw_read32(padapter, 0x284));
+	RTW_INFO("MAC - TX BCNQ_INFO : 0x418 = 0x%08x\n", rtw_read32(padapter, 0x418));
+	RTW_INFO("MAC - RX FIFO Read/write pointer : 0x11c = 0x%08x\n", rtw_read32(padapter, 0x11c));
 }
 
 static void hw_dump_mac_rx_cnt(PADAPTER padapter)
@@ -2679,11 +2752,12 @@ static void dump_drv_trx_info(PADAPTER padapter)
 		, pxmitpriv->free_xmit_extbuf_cnt, pxmitpriv->free_xframe_ext_cnt);
 	RTW_INFO("free_recvframe_cnt=%d\n", precvpriv->free_recvframe_cnt);
 
+#if 0
 	for (i = 0; i < 4; i++) {
 		phwxmit = pxmitpriv->hwxmits + i;
 		RTW_INFO("%d, hwq.accnt=%d\n", i, phwxmit->accnt);
 	}
-
+#endif
 #ifdef CONFIG_USB_HCI
 	RTW_INFO("DRV rx_urb_pending_cnt = %d\n", ATOMIC_READ(&(precvpriv->rx_pending_cnt)));
 #endif
@@ -2708,7 +2782,7 @@ static void hw_var_detect_trx_hang_8733b(PADAPTER padapter)
 	hw_dump_bb_tx_cnt(padapter);
 
 	/* Dump MAC CR */
-	hw_dump_mac_cr(padapter);
+	hw_dump_mac_tx_and_cr(padapter);
 
 	/* Dump MAC RX counter */
 	hw_dump_mac_rx_cnt(padapter);
@@ -2731,7 +2805,7 @@ static void hw_var_detect_rxff_hang(PADAPTER padapter)
 	u32 rxff_cnt_orig_r = 0, rxff_cnt_orig_w = 0, rxff_cnt_r = 0, rxff_cnt_w = 0;
 	u8 i = 0;
 	u8 check_rxff_hang = _FALSE;
-	PHAL_DATA_TYPE hal = GET_HAL_DATA(padapter);
+	HAL_DATA_TYPE *hal = GET_HAL_DATA(padapter);
 	struct sreset_priv *psrtpriv = &hal->srestpriv;
 
 	rxff_cnt_orig_r = rtw_read16(padapter, 0x11C + 2);
@@ -2781,11 +2855,9 @@ static void hw_var_detect_rxff_hang(PADAPTER padapter)
 		psrtpriv->self_dect_case = 2;
 		psrtpriv->self_dect_rx_cnt++;
 		RTW_ERR("RXFF maybe hang, trigger silent reset to recover\n");
-		/*
 		mac_reg_dump(RTW_DBGDUMP, padapter);
 		bb_reg_dump(RTW_DBGDUMP, padapter);
 		rf_reg_dump(RTW_DBGDUMP, padapter);
-		*/
 		rtw_hal_sreset_reset(padapter);
 	}
 }
@@ -3014,7 +3086,6 @@ void rtl8733b_gethwreg(PADAPTER adapter, u8 variable, u8 *val)
 /*
 	case HW_VAR_DL_BCN_SEL:
 	case HW_VAR_AMPDU_MAX_TIME:
-	case HW_VAR_WIRELESS_MODE:
 	case HW_VAR_USB_MODE:
 	case HW_VAR_PORT_SWITCH:
 	case HW_VAR_DO_IQK:

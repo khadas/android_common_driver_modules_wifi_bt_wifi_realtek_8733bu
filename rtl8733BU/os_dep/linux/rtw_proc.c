@@ -1,6 +1,6 @@
 /******************************************************************************
  *
- * Copyright(c) 2007 - 2019 Realtek Corporation.
+ * Copyright(c) 2007 - 2021 Realtek Corporation.
  *
  * This program is free software; you can redistribute it and/or modify it
  * under the terms of version 2 of the GNU General Public License as
@@ -37,6 +37,8 @@ inline struct proc_dir_entry *get_rtw_drv_proc(void)
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(3, 10, 0))
 #define PDE_DATA(inode) PDE((inode))->data
 #define proc_get_parent_data(inode) PDE((inode))->parent->data
+#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 17, 0))
+#define PDE_DATA pde_data
 #endif
 
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(2, 6, 24))
@@ -161,9 +163,40 @@ static int proc_get_mstat(struct seq_file *m, void *v)
 }
 #endif /* DBG_MEM_ALLOC */
 
+static bool regd_info;
 static int proc_get_country_chplan_map(struct seq_file *m, void *v)
 {
-	dump_country_chplan_map(m);
+	dump_country_chplan_map(m, regd_info);
+	return 0;
+}
+
+static ssize_t proc_set_country_chplan_map(struct file *file, const char __user *buffer, size_t count, loff_t *pos, void *data)
+{
+	char tmp[32];
+	int regd_info_val;
+
+	if (count < 1)
+		return -EINVAL;
+
+	if (count > sizeof(tmp)) {
+		rtw_warn_on(1);
+		return -EFAULT;
+	}
+
+	if (buffer && !copy_from_user(tmp, buffer, count)) {
+		int num = sscanf(tmp, "%d", &regd_info_val);
+
+		if (num >= 1)
+			regd_info = regd_info_val ? 1 : 0;
+	} else
+		return -EFAULT;
+
+	return count;
+}
+
+static int proc_get_country_list(struct seq_file *m, void *v)
+{
+	dump_country_list(m);
 	return 0;
 }
 
@@ -172,6 +205,26 @@ static int proc_get_chplan_id_list(struct seq_file *m, void *v)
 	dump_chplan_id_list(m);
 	return 0;
 }
+
+static int proc_get_chplan_country_list(struct seq_file *m, void *v)
+{
+	dump_chplan_country_list(m);
+	return 0;
+}
+
+#if CONFIG_IEEE80211_BAND_6GHZ
+static int proc_get_chplan_6g_id_list(struct seq_file *m, void *v)
+{
+	dump_chplan_6g_id_list(m);
+	return 0;
+}
+
+static int proc_get_chplan_6g_country_list(struct seq_file *m, void *v)
+{
+	dump_chplan_6g_country_list(m);
+	return 0;
+}
+#endif
 
 #ifdef CONFIG_RTW_DEBUG
 static int proc_get_chplan_test(struct seq_file *m, void *v)
@@ -227,8 +280,14 @@ const struct rtw_proc_hdl drv_proc_hdls[] = {
 #ifdef DBG_MEM_ALLOC
 	RTW_PROC_HDL_SSEQ("mstat", proc_get_mstat, NULL),
 #endif /* DBG_MEM_ALLOC */
-	RTW_PROC_HDL_SSEQ("country_chplan_map", proc_get_country_chplan_map, NULL),
+	RTW_PROC_HDL_SSEQ("country_chplan_map", proc_get_country_chplan_map, proc_set_country_chplan_map),
+	RTW_PROC_HDL_SSEQ("country_list", proc_get_country_list, NULL),
 	RTW_PROC_HDL_SSEQ("chplan_id_list", proc_get_chplan_id_list, NULL),
+	RTW_PROC_HDL_SSEQ("chplan_country_list", proc_get_chplan_country_list, NULL),
+#if CONFIG_IEEE80211_BAND_6GHZ
+	RTW_PROC_HDL_SSEQ("chplan_6g_id_list", proc_get_chplan_6g_id_list, NULL),
+	RTW_PROC_HDL_SSEQ("chplan_6g_country_list", proc_get_chplan_6g_country_list, NULL),
+#endif
 #ifdef CONFIG_RTW_DEBUG
 	RTW_PROC_HDL_SSEQ("chplan_test", proc_get_chplan_test, NULL),
 #endif
@@ -685,6 +744,159 @@ exit:
 #endif /* DBG_SDIO */
 #endif /* CONFIG_SDIO_HCI */
 
+#ifdef CONFIG_RTW_IO_RECORDS
+#include <rtw_io_records.h>
+
+static bool io_records_ori_enabled;
+
+static void *proc_start_io_records(struct seq_file *m, loff_t *pos)
+{
+	size_t seq = *pos;
+
+	if (seq == 0) {
+		io_records_ori_enabled = rtw_io_records_enabled();
+		if (io_records_ori_enabled) {
+			struct net_device *dev = m->private;
+			_adapter *adapter = rtw_netdev_priv(dev);
+
+			/* ori enabled, claim and disable */
+			rtw_io_records_claim_and_enable(adapter_to_dvobj(adapter), false);
+		}
+	}
+
+	if (!rtw_io_record_valid(seq))
+		return NULL;
+	return pos;
+}
+
+static void proc_stop_io_records(struct seq_file *m, void *v)
+{
+	if (!v) {
+		if (io_records_ori_enabled && !rtw_io_records_enabled()) {
+			struct net_device *dev = m->private;
+			_adapter *adapter = rtw_netdev_priv(dev);
+
+			/* ori enabled and disabled now, claim and enable */
+			rtw_io_records_claim_and_enable(adapter_to_dvobj(adapter), true);
+		}
+	}
+}
+
+static void *proc_next_io_records(struct seq_file *m, void *v, loff_t *pos)
+{
+	size_t seq = ++(*pos);
+
+	if (!rtw_io_record_valid(seq))
+		return NULL;
+
+	return pos;
+}
+
+static int proc_get_io_records(struct seq_file *m, void *v)
+{
+	struct net_device *dev = m->private;
+	_adapter *adapter = (_adapter *)rtw_netdev_priv(dev);
+	size_t seq = *((loff_t *)(v));
+	bool tab = false;
+
+	if (seq == 0)
+		rtw_io_records_dump_title(m, tab);
+	rtw_io_records_dump_value_by_seq(m, tab, seq);
+
+	return 0;
+}
+
+static int proc_get_io_records_tab(struct seq_file *m, void *v)
+{
+	struct net_device *dev = m->private;
+	_adapter *adapter = (_adapter *)rtw_netdev_priv(dev);
+	size_t seq = *((loff_t *)(v));
+	bool tab = true;
+
+	if (seq == 0)
+		rtw_io_records_dump_title(m, tab);
+	rtw_io_records_dump_value_by_seq(m, tab, seq);
+
+	return 0;
+}
+
+static struct seq_operations seq_ops_io_records = {
+	.start = proc_start_io_records,
+	.stop  = proc_stop_io_records,
+	.next  = proc_next_io_records,
+	.show  = proc_get_io_records,
+};
+
+static struct seq_operations seq_ops_io_records_tab = {
+	.start = proc_start_io_records,
+	.stop  = proc_stop_io_records,
+	.next  = proc_next_io_records,
+	.show  = proc_get_io_records_tab,
+};
+
+static ssize_t proc_set_io_records(struct file *file, const char __user *buffer, size_t count, loff_t *pos, void *data)
+{
+	char tmp[32];
+	int enable;
+
+	if (count < 1)
+		return -EFAULT;
+
+	if (count > sizeof(tmp)) {
+		rtw_warn_on(1);
+		return -EFAULT;
+	}
+
+	if (buffer && !copy_from_user(tmp, buffer, count)) {
+		int num = sscanf(tmp, "%d", &enable);
+
+		if (num >= 1) {
+			struct net_device *dev = data;
+			_adapter *adapter = rtw_netdev_priv(dev);
+			struct dvobj_priv *dvobj = adapter_to_dvobj(adapter);
+
+			if (rtw_io_records_enabled() && !enable) {
+				/* on -> off */
+				rtw_io_records_claim_and_enable(dvobj, false);
+			} else if (!rtw_io_records_enabled() && enable) {
+				/* off -> on */
+				rtw_io_records_clear();
+				rtw_io_records_claim_and_enable(dvobj, true);
+			}
+		}
+	}
+
+	return count;
+}
+
+static int proc_get_io_records_enabled(struct seq_file *m, void *v)
+{
+	RTW_PRINT_SEL(m, "%d\n", rtw_io_records_enabled());
+
+	return 0;
+}
+
+static int proc_get_io_records_summary(struct seq_file *m, void *v)
+{
+	struct net_device *dev = m->private;
+	_adapter *adapter = rtw_netdev_priv(dev);
+	struct dvobj_priv *dvobj = adapter_to_dvobj(adapter);
+	bool ori_en = rtw_io_records_enabled();
+
+	if (ori_en)
+		rtw_io_records_claim_and_enable(dvobj, false);
+
+	rtw_io_records_summary_dump(m);
+
+	if (ori_en) {
+		rtw_io_records_clear();
+		rtw_io_records_claim_and_enable(dvobj, true);
+	}
+
+	return 0;
+}
+#endif /* CONFIG_RTW_IO_RECORDS */
+
 static int proc_get_fw_info(struct seq_file *m, void *v)
 {
 	struct net_device *dev = m->private;
@@ -693,6 +905,27 @@ static int proc_get_fw_info(struct seq_file *m, void *v)
 	rtw_dump_fw_info(m, adapter);
 	return 0;
 }
+
+#ifdef DBG_FW_POLL
+static int proc_get_fw_poll(struct seq_file *m, void *v)
+{
+	struct net_device *dev = m->private;
+	_adapter *adapter = (_adapter *)rtw_netdev_priv(dev);
+	HAL_DATA_TYPE *hal = GET_HAL_DATA(adapter);
+	s32 ret;
+
+	if (rtw_get_hw_init_completed(adapter)) {
+		rtw_run_in_thread_cmd_wait(adapter, ((void *)(rtw_hal_h2c_test)), adapter, 2000);
+		ret = hal->h2c_test_ret;
+	} else
+		ret = RTW_HAL_NOT_READY;
+
+	RTW_PRINT_SEL(m, "%d\n", ret);
+
+	return 0;
+}
+#endif
+
 static int proc_get_mac_reg_dump(struct seq_file *m, void *v)
 {
 	struct net_device *dev = m->private;
@@ -1171,12 +1404,14 @@ static ssize_t proc_set_rx_info_msg(struct file *file, const char __user *buffer
 
 	struct net_device *dev = data;
 	_adapter *padapter = (_adapter *)rtw_netdev_priv(dev);
-	struct recv_priv *precvpriv = &(padapter->recvpriv);
+	struct recv_priv *precvpriv;
 	char tmp[32] = {0};
 	int phy_info_flag = 0;
 
 	if (!padapter)
 		return -EFAULT;
+
+	precvpriv = &(padapter->recvpriv);
 
 	if (count < 1) {
 		RTW_INFO("argument size is less than 1\n");
@@ -1495,7 +1730,7 @@ static int proc_get_chan_plan(struct seq_file *m, void *v)
 	struct net_device *dev = m->private;
 	_adapter *adapter = (_adapter *)rtw_netdev_priv(dev);
 
-	dump_cur_chset(m, adapter_to_rfctl(adapter));
+	dump_cur_chplan(m, adapter_to_rfctl(adapter));
 	return 0;
 }
 
@@ -1504,7 +1739,9 @@ static ssize_t proc_set_chan_plan(struct file *file, const char __user *buffer, 
 	struct net_device *dev = data;
 	_adapter *padapter = (_adapter *)rtw_netdev_priv(dev);
 	char tmp[32];
-	u8 chan_plan = RTW_CHPLAN_UNSPECIFIED;
+	u16 chplan = RTW_CHPLAN_UNSPECIFIED;
+	u16 chplan_6g = RTW_CHPLAN_6G_UNSPECIFIED;
+	u8 env = RTW_ENV_NUM;
 
 	if (!padapter)
 		return -EFAULT;
@@ -1520,12 +1757,14 @@ static ssize_t proc_set_chan_plan(struct file *file, const char __user *buffer, 
 	}
 
 	if (buffer && !copy_from_user(tmp, buffer, count)) {
-		int num = sscanf(tmp, "%hhx", &chan_plan);
-		if (num !=  1)
+		int num = sscanf(tmp, "%hx %hx %hhu", &chplan, &chplan_6g, &env);
+		if (num < 1)
 			return count;
+
+		rtw_chplan_ioctl_input_mapping(&chplan, &chplan_6g);
 	}
 
-	rtw_set_channel_plan(padapter, chan_plan);
+	rtw_set_channel_plan(padapter, chplan, chplan_6g, env, RTW_REGD_SET_BY_USER);
 
 	return count;
 }
@@ -1536,10 +1775,7 @@ static int proc_get_country_code(struct seq_file *m, void *v)
 	_adapter *adapter = (_adapter *)rtw_netdev_priv(dev);
 	struct rf_ctl_t *rfctl = adapter_to_rfctl(adapter);
 
-	if (rfctl->country_ent)
-		dump_country_chplan(m, rfctl->country_ent);
-	else
-		RTW_PRINT_SEL(m, "unspecified\n");
+	dump_cur_country(m, rfctl);
 
 	return 0;
 }
@@ -1550,6 +1786,7 @@ static ssize_t proc_set_country_code(struct file *file, const char __user *buffe
 	_adapter *padapter = (_adapter *)rtw_netdev_priv(dev);
 	char tmp[32];
 	char alpha2[2];
+	u8 env = RTW_ENV_NUM;
 	int num;
 
 	if (count < 1)
@@ -1563,13 +1800,96 @@ static ssize_t proc_set_country_code(struct file *file, const char __user *buffe
 	if (!buffer || copy_from_user(tmp, buffer, count))
 		goto exit;
 
+	/* TODO: accept environment */
 	num = sscanf(tmp, "%c%c", &alpha2[0], &alpha2[1]);
-	if (num !=	2)
+	if (num < 2)
 		return count;
 
-	rtw_set_country(padapter, alpha2);
+	rtw_set_country(padapter, alpha2, env, RTW_REGD_SET_BY_USER);
 
 exit:
+	return count;
+}
+
+#if CONFIG_IEEE80211_BAND_6GHZ
+static int proc_get_env(struct seq_file *m, void *v)
+{
+	struct net_device *dev = m->private;
+	_adapter *adapter = (_adapter *)rtw_netdev_priv(dev);
+
+	dump_cur_env(m, adapter_to_rfctl(adapter));
+
+	return 0;
+}
+
+static ssize_t proc_set_env(struct file *file, const char __user *buffer, size_t count, loff_t *pos, void *data)
+{
+	struct net_device *dev = data;
+	_adapter *padapter = (_adapter *)rtw_netdev_priv(dev);
+	char tmp[32];
+	u8 env = RTW_ENV_NUM;
+
+	if (!padapter)
+		return -EFAULT;
+
+	if (count < 1) {
+		RTW_INFO("argument size is less than 1\n");
+		return -EFAULT;
+	}
+
+	if (count > sizeof(tmp)) {
+		rtw_warn_on(1);
+		return -EFAULT;
+	}
+
+	if (buffer && !copy_from_user(tmp, buffer, count)) {
+		int num = sscanf(tmp, "%hhu", &env);
+
+		if (num < 1)
+			return count;
+	}
+
+	rtw_set_env(padapter, env, RTW_REGD_SET_BY_USER);
+
+	return count;
+}
+#endif /* CONFIG_IEEE80211_BAND_6GHZ */
+
+static int proc_get_chplan_confs(struct seq_file *m, void *v)
+{
+	struct net_device *dev = m->private;
+	_adapter *adapter = (_adapter *)rtw_netdev_priv(dev);
+	struct rf_ctl_t *rfctl = adapter_to_rfctl(adapter);
+
+	dump_cur_chplan_confs(m, rfctl);
+
+	return 0;
+}
+
+static ssize_t proc_set_chplan_confs(struct file *file, const char __user *buffer, size_t count, loff_t *pos, void *data)
+{
+	struct net_device *dev = data;
+	_adapter *adapter = rtw_netdev_priv(dev);
+	char *tmp;
+	struct chplan_confs confs;
+
+	if (!buffer || count < 1)
+		return -EFAULT;
+
+	tmp = rtw_vmalloc(count + 1);
+	if (!tmp)
+		return -ENOMEM;
+
+	if (copy_from_user(tmp, buffer, count))
+		goto exit;
+	tmp[count] = '\0';
+
+	if (rtw_parse_chplan_confs_cmd_str(&confs, tmp))
+		rtw_set_chplan_confs_cmd(adapter, RTW_CMDF_WAIT_ACK, &confs);
+
+exit:
+	rtw_vmfree(tmp, count + 1);
+
 	return count;
 }
 
@@ -1589,7 +1909,6 @@ static ssize_t proc_set_cap_spt_op_class_ch(struct file *file, const char __user
 	struct net_device *dev = data;
 	_adapter *padapter = (_adapter *)rtw_netdev_priv(dev);
 	char tmp[32];
-	int num;
 
 	if (count < 1)
 		return -EFAULT;
@@ -1602,7 +1921,7 @@ static ssize_t proc_set_cap_spt_op_class_ch(struct file *file, const char __user
 	if (!buffer || copy_from_user(tmp, buffer, count))
 		goto exit;
 
-	num = sscanf(tmp, "%d", &cap_spt_op_class_ch_detail);
+	sscanf(tmp, "%d", &cap_spt_op_class_ch_detail);
 
 exit:
 	return count;
@@ -1624,7 +1943,6 @@ static ssize_t proc_set_reg_spt_op_class_ch(struct file *file, const char __user
 	struct net_device *dev = data;
 	_adapter *padapter = (_adapter *)rtw_netdev_priv(dev);
 	char tmp[32];
-	int num;
 
 	if (count < 1)
 		return -EFAULT;
@@ -1637,7 +1955,7 @@ static ssize_t proc_set_reg_spt_op_class_ch(struct file *file, const char __user
 	if (!buffer || copy_from_user(tmp, buffer, count))
 		goto exit;
 
-	num = sscanf(tmp, "%d", &reg_spt_op_class_ch_detail);
+	sscanf(tmp, "%d", &reg_spt_op_class_ch_detail);
 
 exit:
 	return count;
@@ -1659,7 +1977,6 @@ static ssize_t proc_set_cur_spt_op_class_ch(struct file *file, const char __user
 	struct net_device *dev = data;
 	_adapter *padapter = (_adapter *)rtw_netdev_priv(dev);
 	char tmp[32];
-	int num;
 
 	if (count < 1)
 		return -EFAULT;
@@ -1672,7 +1989,7 @@ static ssize_t proc_set_cur_spt_op_class_ch(struct file *file, const char __user
 	if (!buffer || copy_from_user(tmp, buffer, count))
 		goto exit;
 
-	num = sscanf(tmp, "%d", &cur_spt_op_class_ch_detail);
+	sscanf(tmp, "%d", &cur_spt_op_class_ch_detail);
 
 exit:
 	return count;
@@ -1692,7 +2009,7 @@ ssize_t proc_set_macaddr_acl(struct file *file, const char __user *buffer, size_
 {
 	struct net_device *dev = data;
 	_adapter *adapter = (_adapter *)rtw_netdev_priv(dev);
-	char tmp[17 * NUM_ACL + 32] = {0};
+	char *tmp = NULL;
 	u8 period;
 	char cmd[32];
 	u8 mode;
@@ -1715,9 +2032,14 @@ ssize_t proc_set_macaddr_acl(struct file *file, const char __user *buffer, size_
 	if (count < 1)
 		return -EFAULT;
 
-	if (count > sizeof(tmp)) {
+	tmp = (char *) rtw_zmalloc(17 * NUM_ACL + 32);
+	if (!tmp)
+		return -ENOMEM;
+
+	if (count > (17 * NUM_ACL + 32)) {
 		rtw_warn_on(1);
-		return -EFAULT;
+		count = -EFAULT;
+		goto exit;
 	}
 
 	if (buffer && !copy_from_user(tmp, buffer, count)) {
@@ -1811,6 +2133,8 @@ ssize_t proc_set_macaddr_acl(struct file *file, const char __user *buffer, size_
 	}
 
 exit:
+	if (tmp)
+		rtw_mfree(tmp, 17 * NUM_ACL + 32);
 	return count;
 }
 #endif /* CONFIG_RTW_MACADDR_ACL */
@@ -1944,6 +2268,19 @@ exit:
 	return count;
 }
 
+#ifdef CONFIG_80211D
+static int proc_get_country_ie_slave_records(struct seq_file *m, void *v)
+{
+	struct net_device *dev = m->private;
+	_adapter *adapter = (_adapter *)rtw_netdev_priv(dev);
+	struct rf_ctl_t *rfctl = adapter_to_rfctl(adapter);
+
+	dump_country_ie_slave_records(m, rfctl, 0);
+
+	return 0;
+}
+#endif /* CONFIG_80211D */
+
 #ifdef CONFIG_DFS_MASTER
 static int proc_get_dfs_test_case(struct seq_file *m, void *v)
 {
@@ -1993,11 +2330,9 @@ ssize_t proc_set_update_non_ocp(struct file *file, const char __user *buffer, si
 {
 	struct net_device *dev = data;
 	_adapter *adapter = (_adapter *)rtw_netdev_priv(dev);
-	struct rf_ctl_t *rfctl = adapter_to_rfctl(adapter);
 	char tmp[32];
-	u8 ch, bw = CHANNEL_WIDTH_20, offset = HAL_PRIME_CHNL_OFFSET_DONT_CARE;
+	u8 band, ch, bw = CHANNEL_WIDTH_20, offset = CHAN_OFFSET_NO_EXT;
 	int ms = -1;
-	bool updated = 0;
 
 	if (count < 1)
 		return -EFAULT;
@@ -2009,23 +2344,12 @@ ssize_t proc_set_update_non_ocp(struct file *file, const char __user *buffer, si
 
 	if (buffer && !copy_from_user(tmp, buffer, count)) {
 
-		int num = sscanf(tmp, "%hhu %hhu %hhu %d", &ch, &bw, &offset, &ms);
+		int num = sscanf(tmp, "%hhu %hhu %hhu %hhu %d", &band, &ch, &bw, &offset, &ms);
 
-		if (num < 1 || (bw != CHANNEL_WIDTH_20 && num < 3))
+		if (num < 1 || (bw != CHANNEL_WIDTH_20 && num < 4))
 			goto exit;
 
-		if (bw == CHANNEL_WIDTH_20)
-			updated = rtw_chset_update_non_ocp_ms(rfctl->channel_set
-				, ch, bw, HAL_PRIME_CHNL_OFFSET_DONT_CARE, ms);
-		else
-			updated = rtw_chset_update_non_ocp_ms(rfctl->channel_set
-				, ch, bw, offset, ms);
-
-		if (updated) {
-			u8 cch = rtw_get_center_ch(ch, bw, offset);
-
-			rtw_nlrtw_nop_start_event(adapter, cch, bw);
-		}
+		rtw_rfctl_force_update_non_ocp_ms(adapter_to_rfctl(adapter), band, ch, bw, offset, ms);
 	}
 
 exit:
@@ -2183,8 +2507,11 @@ static ssize_t proc_set_dfs_slave_with_rd(struct file *file, const char __user *
 	rd = rd ? 1 : 0;
 
 	if (rfctl->dfs_slave_with_rd != rd) {
+		int i;
+
 		rfctl->dfs_slave_with_rd = rd;
-		rtw_dfs_rd_en_decision_cmd(adapter);
+		for (i = HW_BAND_0; i < HW_BAND_MAX; i++)
+			rtw_dfs_rd_en_decision_cmd(adapter_to_dvobj(adapter), i);
 	}
 
 exit:
@@ -2291,13 +2618,15 @@ static ssize_t proc_set_udpport(struct file *file, const char __user *buffer, si
 {
 	struct net_device *dev = data;
 	_adapter *padapter = (_adapter *)rtw_netdev_priv(dev);
-	struct recv_priv *precvpriv = &(padapter->recvpriv);
+	struct recv_priv *precvpriv;
 	int sink_udpport = 0;
 	char tmp[32];
 
 
 	if (!padapter)
 		return -EFAULT;
+
+	precvpriv = &(padapter->recvpriv);
 
 	if (count < 1) {
 		RTW_INFO("argument size is less than 1\n");
@@ -2320,6 +2649,9 @@ static ssize_t proc_set_udpport(struct file *file, const char __user *buffer, si
 
 	}
 	precvpriv->sink_udpport = sink_udpport;
+	precvpriv->pre_rtp_rxseq = 0;
+	precvpriv->cur_rtp_rxseq = 0;
+	precvpriv->rtp_drop_count = 0;
 
 	return count;
 
@@ -2691,7 +3023,7 @@ static void rtw_set_tx_bw_mode(struct _ADAPTER *adapter, u8 bw_mode)
 		for (i = 0; i < MACID_NUM_SW_LIMIT; i++) {
 			sta = macid_ctl->sta[i];
 			if (sta && !is_broadcast_mac_addr(sta->cmn.mac_addr))
-				rtw_dm_ra_mask_wk_cmd(adapter, (u8 *)sta);
+				rtw_dm_ra_mask_wk_cmd(adapter, sta);
 		}
 	}
 }
@@ -2727,12 +3059,15 @@ exit:
 
 static int proc_get_hal_txpwr_info(struct seq_file *m, void *v)
 {
-#ifdef CONFIG_TXPWR_PG_WITH_PWR_IDX
 	struct net_device *dev = m->private;
 	_adapter *adapter = (_adapter *)rtw_netdev_priv(dev);
 	HAL_DATA_TYPE *hal_data = GET_HAL_DATA(adapter);
+#ifdef CONFIG_TXPWR_PG_WITH_PWR_IDX
 	struct hal_spec_t *hal_spec = GET_HAL_SPEC(adapter);
+#endif
 
+	RTW_PRINT_SEL(m, "txpwr_pg_mode: %s\n", txpwr_pg_mode_str(hal_data->txpwr_pg_mode));
+#ifdef CONFIG_TXPWR_PG_WITH_PWR_IDX
 	if (hal_data->txpwr_pg_mode == TXPWR_PG_WITH_PWR_IDX) {
 		if (hal_is_band_support(adapter, BAND_ON_2_4G))
 			dump_hal_txpwr_info_2g(m, adapter, hal_spec->rfpath_num_2g, hal_data->max_tx_cnt);
@@ -2784,7 +3119,7 @@ static int proc_get_tpc_settings(struct seq_file *m, void *v)
 	struct net_device *dev = m->private;
 	_adapter *adapter = (_adapter *)rtw_netdev_priv(dev);
 
-	dump_txpwr_tpc_settings(m, adapter);
+	dump_txpwr_tpc_settings(m, adapter_to_dvobj(adapter));
 
 	return 0;
 }
@@ -2819,7 +3154,7 @@ static ssize_t proc_set_tpc_settings(struct file *file, const char __user *buffe
 		rfctl->tpc_mode = mode;
 
 		if (rtw_get_hw_init_completed(adapter))
-			rtw_run_in_thread_cmd_wait(adapter, ((void *)(rtw_hal_update_txpwr_level)), adapter, 2000);
+			rtw_run_in_thread_cmd_wait(adapter, ((void *)(rtw_update_txpwr_level_all_hwband)), adapter_to_dvobj(adapter), 2000);
 	}
 
 	return count;
@@ -2859,7 +3194,7 @@ static ssize_t proc_set_antenna_gain(struct file *file, const char __user *buffe
 		rfctl->antenna_gain = gain;
 
 		if (rtw_get_hw_init_completed(adapter))
-			rtw_run_in_thread_cmd_wait(adapter, ((void *)(rtw_hal_update_txpwr_level)), adapter, 2000);
+			rtw_run_in_thread_cmd_wait(adapter, ((void *)(rtw_update_txpwr_level_all_hwband)), adapter_to_dvobj(adapter), 2000);
 	}
 
 	return count;
@@ -2870,7 +3205,7 @@ static int proc_get_tx_power_ext_info(struct seq_file *m, void *v)
 	struct net_device *dev = m->private;
 	_adapter *adapter = (_adapter *)rtw_netdev_priv(dev);
 
-	dump_tx_power_ext_info(m, adapter);
+	dump_tx_power_ext_info(m, adapter_to_dvobj(adapter));
 
 	return 0;
 }
@@ -2908,7 +3243,7 @@ static ssize_t proc_set_tx_power_ext_info(struct file *file, const char __user *
 		else
 			rtw_run_in_thread_cmd(adapter, ((void *)(phy_reload_tx_power_ext_info)), adapter);
 
-		rtw_run_in_thread_cmd_wait(adapter, ((void *)(rtw_hal_update_txpwr_level)), adapter, 2000);
+		rtw_run_in_thread_cmd_wait(adapter, ((void *)(rtw_update_txpwr_level_all_hwband)), adapter_to_dvobj(adapter), 2000);
 
 clear_ps_deny:
 		rtw_ps_deny_cancel(adapter, PS_DENY_IOCTL);
@@ -2964,7 +3299,7 @@ static int proc_get_tx_power_idx(struct seq_file *m, void *v)
 		RTW_INFO("%s path=%u, rs=%u\n", __func__, path, rs);
 
 	if (path == RF_PATH_A && rs == CCK)
-		dump_tx_power_idx_title(m, adapter, bw, cch, 0);
+		dump_tx_power_idx_title(m, adapter, bw, 0, 0);
 	dump_tx_power_idx_by_path_rs(m, adapter, path, rs, bw, cch, 0);
 
 	return 0;
@@ -3043,7 +3378,7 @@ static int proc_get_txpwr_total_dbm(struct seq_file *m, void *v)
 	u8 cch = hal_data->current_channel;
 
 	if (rs == CCK)
-		dump_txpwr_total_dbm_title(m, adapter, bw, cch, 0);
+		dump_txpwr_total_dbm_title(m, adapter, bw, 0, 0);
 	dump_txpwr_total_dbm_by_rs(m, adapter, rs, bw, cch, 0);
 
 	return 0;
@@ -3627,8 +3962,58 @@ ssize_t proc_set_btc_reduce_wl_txpwr(struct file *file, const char __user *buffe
 
 	num = sscanf(tmp, "%d", &val);
 
-	if ((IS_HARDWARE_TYPE_8822C(padapter)) && (hal_data->EEPROMBluetoothCoexist == _TRUE))
+	if ((IS_HARDWARE_TYPE_8822C(padapter)
+		|| IS_HARDWARE_TYPE_8822E(padapter)
+		|| IS_HARDWARE_TYPE_8733B(padapter))
+		&& (hal_data->EEPROMBluetoothCoexist == _TRUE))
 		rtw_btc_reduce_wl_txpwr_cmd(padapter, val);
+
+	return count;
+}
+
+ssize_t proc_set_btc_agc_tbl(struct file *file, const char __user *buffer, size_t count, loff_t *pos, void *data)
+{
+	struct net_device *dev = data;
+	PADAPTER padapter;
+	HAL_DATA_TYPE *hal_data;
+	u8 tmp[80] = {0};
+	u32 bt_linked = 0;
+	u32 agc_tbl_idx = 0;
+	u32 num;
+
+	padapter = (PADAPTER)rtw_netdev_priv(dev);
+	hal_data = GET_HAL_DATA(padapter);
+
+	if (NULL == buffer) {
+		RTW_INFO(FUNC_ADPT_FMT ": input buffer is NULL!\n",
+			 FUNC_ADPT_ARG(padapter));
+
+		return -EFAULT;
+	}
+
+	if (count < 1) {
+		RTW_INFO(FUNC_ADPT_FMT ": input length is 0!\n",
+			 FUNC_ADPT_ARG(padapter));
+
+		return -EFAULT;
+	}
+
+	num = count;
+	if (num > (sizeof(tmp) - 1))
+		num = (sizeof(tmp) - 1);
+
+	if (copy_from_user(tmp, buffer, num)) {
+		RTW_INFO(FUNC_ADPT_FMT ": copy buffer from user space FAIL!\n",
+			 FUNC_ADPT_ARG(padapter));
+
+		return -EFAULT;
+	}
+
+	num = sscanf(tmp, "%d %d", &bt_linked, &agc_tbl_idx);
+
+	/* currently only 8822E can support this operation */
+	if (IS_HARDWARE_TYPE_8822E(padapter) && (hal_data->EEPROMBluetoothCoexist == _TRUE))
+		rtw_btcoex_set_agc_tbl(padapter, bt_linked, agc_tbl_idx);
 
 	return count;
 }
@@ -3955,8 +4340,9 @@ static int proc_get_napi_info(struct seq_file *m, void *v)
 	struct registry_priv *pregistrypriv = &adapter->registrypriv;
 	u8 napi = 0, gro = 0;
 	u32 weight = 0;
-	struct dvobj_priv *d;
-	d = adapter_to_dvobj(adapter);
+#ifdef CONFIG_RTW_NAPI_DYNAMIC
+	struct dvobj_priv *d = adapter_to_dvobj(adapter);
+#endif /* CONFIG_RTW_NAPI_DYNAMIC */
 
 
 #ifdef CONFIG_RTW_NAPI
@@ -3988,7 +4374,6 @@ static int proc_get_napi_info(struct seq_file *m, void *v)
 	RTW_PRINT_SEL(m, "GRO %s\n", gro?"enable":"disable");
 
 	return 0;
-
 }
 
 #ifdef CONFIG_RTW_NAPI_DYNAMIC
@@ -4036,6 +4421,146 @@ static ssize_t proc_set_napi_th(struct file *file, const char __user *buffer, si
 }
 #endif /* CONFIG_RTW_NAPI_DYNAMIC */
 
+#ifdef CONFIG_BCN_CNT
+static int proc_get_bcn_time(struct seq_file *m, void *v)
+{
+	struct net_device *dev = m->private;
+	_adapter *padapter = (_adapter *)rtw_netdev_priv(dev);
+	struct dvobj_priv *dvobj = adapter_to_dvobj(padapter);
+	struct mlme_priv *pmlmepriv = &padapter->mlmepriv;
+	struct bcn_cnt_priv *bcn_cntpriv = &padapter->bcn_cntpriv;
+
+	if (dvobj->bcn_cnt_trx_switch == RX_BCN_CNT) {
+		if (!MLME_IS_STA(padapter)) {
+			RTW_PRINT_SEL(m, "Not STA mode\n");
+			return 0;
+		}
+
+		if (!check_fwstate(pmlmepriv, WIFI_ASOC_STATE)) {
+			RTW_PRINT_SEL(m, "No Linked BSS.\n");
+			return 0;
+		}
+	} else {
+		if (!MLME_IS_AP(padapter)) {
+			RTW_PRINT_SEL(m, "Not AP mode\n");
+			return 0;
+		}
+	}
+
+	if (bcn_cntpriv) {
+		sysptime bcn_ts;
+		u64 bcn_tsf;
+		_irqL irqL;
+
+		_enter_critical(&bcn_cntpriv->bcn_lock, &irqL);
+		bcn_ts = bcn_cntpriv->bcn_ts;
+		bcn_tsf = bcn_cntpriv->bcn_tsf;
+		_exit_critical(&bcn_cntpriv->bcn_lock, &irqL);
+
+		if (dvobj->bcn_cnt_trx_switch == TX_BCN_CNT)
+			RTW_PRINT_SEL(m, "beacon tsf: %llu, \n"
+			"beacon tx timestamp (ns): %lld\n", bcn_tsf, bcn_ts);
+		else
+			RTW_PRINT_SEL(m, "beacon tsf: %llu, \n"
+			"beacon rx timestamp (ns): %lld\n", bcn_tsf, bcn_ts);
+	}
+	return 0;
+}
+
+static int proc_get_bcn_cnt_trx(struct seq_file *m, void *v)
+{
+	struct net_device *dev = m->private;
+	_adapter *adapter = (_adapter *)rtw_netdev_priv(dev);
+	struct dvobj_priv *dvobj = adapter_to_dvobj(adapter);
+
+	RTW_PRINT_SEL(m, "%s\n", dvobj->bcn_cnt_trx_switch?"TX beacon count":"RX beacon count");
+	return 0;
+}
+
+static ssize_t proc_set_bcn_cnt_trx(struct file *file, const char __user *buffer, size_t count, loff_t *pos, void *data)
+{
+
+	struct net_device *dev = data;
+	_adapter *adapter = (_adapter *)rtw_netdev_priv(dev);
+	struct dvobj_priv *dvobj = adapter_to_dvobj(GET_PRIMARY_ADAPTER(adapter));
+	_adapter *ap_iface = NULL;
+	_adapter *sta_iface =NULL;
+	_adapter *tmp_iface = NULL;
+	struct mlme_priv *mlmepriv = &adapter->mlmepriv;
+	struct sta_info *sta = NULL;
+	char tmp[32];
+	int enable = 1, disable = 0;
+	int bcn_cnt_trx_switch = 0;
+	int i = 0;
+
+	if (!adapter)
+		return -EFAULT;
+
+	if (count < 1) {
+		RTW_INFO("argument size is less than 1\n");
+		return -EFAULT;
+	}
+
+	if (count > sizeof(tmp)) {
+		rtw_warn_on(1);
+		return -EFAULT;
+	}
+
+	if (buffer && !copy_from_user(tmp, buffer, count)) {
+
+		int num = sscanf(tmp, "%d",&bcn_cnt_trx_switch);
+
+		if (num < 1)
+			return -EINVAL;
+
+		if (bcn_cnt_trx_switch == RX_BCN_CNT || bcn_cnt_trx_switch == TX_BCN_CNT)
+			dvobj->bcn_cnt_trx_switch = bcn_cnt_trx_switch;
+		else
+			return -EINVAL;
+
+		if (rtw_mi_get_assoced_sta_num(adapter) || rtw_mi_get_ap_num(adapter)) {
+			for (i = 0; i < dvobj->iface_nums; i++) {
+				tmp_iface = dvobj->padapters[i];
+				if (tmp_iface->is_first_ap)
+					ap_iface = tmp_iface;
+				if (tmp_iface->is_first_ld_sta)
+					sta_iface = tmp_iface;
+			}
+		}
+
+		if (dvobj->bcn_cnt_trx_switch == RX_BCN_CNT) {
+			if (rtw_mi_get_ap_num(adapter)) {
+				rtw_hal_set_hwreg(ap_iface, HW_VAR_TX_BCN_CNT, (u8 *)(&disable));
+				rtw_reset_bcn_cnt_info(ap_iface);
+			}
+			if (rtw_mi_get_assoced_sta_num(adapter)) {
+				sta = rtw_get_stainfo(&sta_iface->stapriv, get_bssid(&sta_iface->mlmepriv));
+				if (sta) {
+#ifdef CONFIG_FW_MULTI_PORT_SUPPORT
+				rtw_hal_set_default_port_id_cmd(sta_iface, sta->cmn.mac_id);
+#endif
+				rtw_hal_set_hwreg(sta_iface, HW_VAR_RX_BCN_CNT, (u8 *)(&enable));
+				}
+			}
+
+		} else {
+			if (rtw_mi_get_assoced_sta_num(adapter)) {
+				rtw_hal_set_hwreg(sta_iface, HW_VAR_RX_BCN_CNT, (u8 *)(&disable));
+				rtw_reset_bcn_cnt_info(sta_iface);
+			}
+			if (rtw_mi_get_ap_num(adapter))
+				rtw_hal_set_hwreg(ap_iface, HW_VAR_TX_BCN_CNT, (u8 *)(&enable));
+		}
+
+		RTW_INFO("bcn_cnt_trx_switch:%d\n", dvobj->bcn_cnt_trx_switch);
+
+
+	} else
+		return -EFAULT;
+
+	return count;
+}
+#endif
 
 ssize_t proc_set_dynamic_agg_enable(struct file *file, const char __user *buffer, size_t count, loff_t *pos, void *data)
 {
@@ -5265,6 +5790,259 @@ static ssize_t proc_set_amsdu_mode(struct file *file, const char __user *buffer,
 
 }
 
+static char *phydm_msg = NULL;
+#define PHYDM_MSG_LEN	80*24*4
+
+#ifdef CONFIG_SELF_DIAG_INFO
+
+enum diag_cmd_type {
+	DIAG_CMD_UNKNOW,
+	DIAG_CMD_BB,	/* 1 */
+	DIAG_CMD_RF,	/* 2 */
+	DIAG_CMD_MAC,	/* 3 */
+	DIAG_CMD_MAX
+};
+
+static void _cmd_set(_adapter *padapter,
+		     char *cmd_string, enum diag_cmd_type type)
+{
+	char buf[25] = {0};
+	u32 cmd_len = 0;
+	struct dm_struct *phydm;
+
+	phydm = adapter_to_phydm(padapter);
+	cmd_len = strlen(cmd_string);
+
+	if (cmd_len > 23) { /*23 + 1(space character) + 1(end character) = 25*/
+		RTW_ERR("%s, cmd_len(%d) > 23, please check this!!\n",
+			__func__, cmd_len);
+	}
+	/* Adding a whitespace at the end of the command string
+	 * is a workaround for submodules string handling.
+	 */
+	snprintf(buf, 25, "%s ", cmd_string);
+
+	_rtw_memset(phydm_msg, 0, PHYDM_MSG_LEN);
+
+	switch (type) {
+	case DIAG_CMD_BB:
+	case DIAG_CMD_RF:
+		phydm_cmd(phydm, buf, cmd_len, 1, phydm_msg, PHYDM_MSG_LEN);
+		break;
+	case DIAG_CMD_MAC:
+		rtw_halmac_cmd(adapter_to_dvobj(padapter),
+			       buf, cmd_len, phydm_msg, PHYDM_MSG_LEN);
+		break;
+	default:
+		RTW_ERR("%s, UNKNOW TYPE(%d)\n", __func__, type);
+		break;
+	}
+}
+
+static int proc_get_self_diag_info(struct seq_file *m, void *v)
+{
+	static systime last_time = 0;
+	struct net_device *netdev = (struct net_device *)m->private;
+	_adapter *padapter = (_adapter *)rtw_netdev_priv(netdev);
+	struct dvobj_priv *dvobj = adapter_to_dvobj(padapter);
+#ifdef CONFIG_USB_HCI
+	int i;
+	u32 trx_submit = 0;
+	u32 trx_submit_fail = 0;
+	u32 trx_complete = 0;
+	u32 trx_complete_fail = 0;
+	u32 trx_last_submit = 0;
+	char trx_string[10] = {0};
+#endif
+
+	if (NULL == phydm_msg) {
+		phydm_msg = rtw_zmalloc(PHYDM_MSG_LEN);
+		if (NULL == phydm_msg)
+			return -ENOMEM;
+	} else {
+		_rtw_memset(phydm_msg, 0, PHYDM_MSG_LEN);
+	}
+
+	/* MAC */
+	_RTW_PRINT_SEL(m, "\n==================================[MAC info]==================================\n");
+	_cmd_set(padapter, "self_diag", DIAG_CMD_MAC);
+	_RTW_PRINT_SEL(m, "%s\n", phydm_msg);
+
+	/* BB */
+	_RTW_PRINT_SEL(m, "=================================[BB info]==================================\n");
+	if (dvobj->bb_self_diag_en) {
+		_cmd_set(padapter, "auto_dbg query 0", DIAG_CMD_BB);
+		_RTW_PRINT_SEL(m, "%s\n", phydm_msg);
+
+		_cmd_set(padapter, "auto_dbg query 2", DIAG_CMD_BB);
+		_RTW_PRINT_SEL(m, "%s\n", phydm_msg);
+
+		_cmd_set(padapter, "auto_dbg query 3", DIAG_CMD_BB);
+		_RTW_PRINT_SEL(m, "%s\n", phydm_msg);
+
+	} else {
+		_RTW_PRINT_SEL(m, "\nPlease use \"echo bb 1 > /proc/net/xxxxx/wlanx/self_diag_info\" to enable bb self diag\n\n");
+	}
+
+	/* RF */
+	_RTW_PRINT_SEL(m, "==================================[RF info]==================================\n");
+	_cmd_set(padapter, "rf dz_dbg rfkinfo", DIAG_CMD_RF);
+	_RTW_PRINT_SEL(m, "%s\n", phydm_msg);
+
+	_cmd_set(padapter, "rf dz_dbg rtinfo", DIAG_CMD_RF);
+	_RTW_PRINT_SEL(m, "%s\n", phydm_msg);
+
+	rtw_mfree(phydm_msg, PHYDM_MSG_LEN);
+	phydm_msg = NULL;
+
+	_RTW_PRINT_SEL(m, "==================================[driver info]==================================\n");
+
+	if (last_time != 0) {
+		_RTW_PRINT_SEL(m, "get passing time from last get self_diag_info (%d ms)\n\n",
+			       rtw_get_passing_time_ms(last_time));
+	}
+	last_time = rtw_get_current_time();
+
+	_RTW_PRINT_SEL(m, "driver warn on count = %u \n\n",
+		       ATOMIC_READ(&rtw_warn_on_cnt));
+
+#ifdef CONFIG_USB_HCI
+	_RTW_PRINT_SEL(m, "%s%17s, %s\n", "Driver RX:", "Last count", "Current count");
+	_RTW_PRINT_SEL(m, "BULK_ID, Status, %s, %s, %s, %s, %s\n",
+		       "read_port ", "read_port", "read_port_complete",
+		       "read_port_fail", "read_port_complete_fail");
+	for (i = 0; i < RX_STATS_MAX_NUM; i++) {
+		trx_submit = dvobj->trx_stats.rx_submit_cnt[i];
+		trx_submit_fail = dvobj->trx_stats.rx_submit_fail[i];
+		trx_complete = dvobj->trx_stats.rx_complete_cnt[i];
+		trx_complete_fail = dvobj->trx_stats.rx_complete_fail[i];
+		trx_last_submit = dvobj->trx_stats.last_rx_submit_cnt[i];
+		strcpy(trx_string, "-------");
+
+		if (trx_last_submit != 0) {
+			if (trx_last_submit == trx_submit)
+				strcpy(trx_string, "No RX");
+			else
+				strcpy(trx_string, "Have RX");
+		}
+
+		if (trx_submit) {
+			_RTW_PRINT_SEL(m, "(%2d,%7s,%u,%u,%u,%u,%u)\n",
+				       i, trx_string, trx_last_submit,
+				       trx_submit, trx_complete, trx_submit_fail,
+				       trx_complete_fail);
+		}
+		dvobj->trx_stats.last_rx_submit_cnt[i] = trx_submit;
+	}
+	_RTW_PRINT_SEL(m, "\n%s%17s, %s\n", "Driver TX:", "Last count", "Current count");
+	_RTW_PRINT_SEL(m, "BULK_ID, Status, %s, %s, %s, %s, %s\n",
+		       "write_port", "write_port", "write_port_complete",
+		       "write_port_fail", "write_port_complete_fail");
+
+	for (i = 0; i < TX_STATS_MAX_NUM; i++) {
+		trx_submit = dvobj->trx_stats.tx_submit_cnt[i];
+		trx_submit_fail = dvobj->trx_stats.tx_submit_fail[i];
+		trx_complete = dvobj->trx_stats.tx_complete_cnt[i];
+		trx_complete_fail = dvobj->trx_stats.tx_complete_fail[i];
+		trx_last_submit = dvobj->trx_stats.last_tx_submit_cnt[i];
+		strcpy(trx_string, "-------");
+
+		if (trx_last_submit != 0) {
+			if (trx_last_submit == trx_submit)
+				strcpy(trx_string, "No TX");
+			else
+				strcpy(trx_string, "Have TX");
+		}
+
+		if (trx_submit) {
+			_RTW_PRINT_SEL(m, "(%2d,%7s,%u,%u,%u,%u,%u)\n",
+				       i, trx_string, trx_last_submit,
+				       trx_submit, trx_complete, trx_submit_fail,
+				       trx_complete_fail);
+		}
+		dvobj->trx_stats.last_tx_submit_cnt[i] = trx_submit;
+	}
+#endif
+	return 0;
+}
+
+static ssize_t proc_set_self_diag_info(struct file *file, const char __user *buffer, size_t count, loff_t *pos, void *data)
+{
+	char *in_buf;
+	char type[32] = {0};
+	char val;
+	struct net_device *dev = data;
+	_adapter *adapter= (_adapter *)rtw_netdev_priv(dev);
+	struct dvobj_priv *dvobj = adapter_to_dvobj(adapter);
+
+	if (count < 1)
+		return -EINVAL;
+
+	if (count > sizeof(type)) {
+		rtw_warn_on(1);
+		return -EFAULT;
+	}
+
+	in_buf = rtw_zmalloc(count + 1);
+	if (!in_buf)
+		return -ENOMEM;
+	if (copy_from_user(in_buf, buffer, count)) {
+		rtw_mfree(in_buf, count + 1);
+		return -EFAULT;
+	}
+	if (sscanf(in_buf, "%s %c", type, &val) != 2) {
+		rtw_mfree(in_buf, count + 1);
+		return -EINVAL;
+	}
+
+	rtw_mfree(in_buf, count + 1);
+
+	RTW_INFO("type : %s\n", type);
+
+	if (strcmp(type, "bb") == 0) {
+		char buf[25] = {0};
+
+		if (NULL == phydm_msg) {
+			phydm_msg = rtw_zmalloc(PHYDM_MSG_LEN);
+			if (NULL == phydm_msg)
+				return -ENOMEM;
+		} else {
+			_rtw_memset(phydm_msg, 0, PHYDM_MSG_LEN);
+		}
+
+		/* BB */
+		snprintf(buf, 25, "%s %c", "auto_dbg type 0", val);
+		_cmd_set(adapter, buf, DIAG_CMD_BB);
+
+		snprintf(buf, 25, "%s %c", "auto_dbg type 2", val);
+		_cmd_set(adapter, buf, DIAG_CMD_BB);
+
+		snprintf(buf, 25, "%s %c", "auto_dbg type 3", val);
+		_cmd_set(adapter, buf, DIAG_CMD_BB);
+
+		rtw_mfree(phydm_msg, PHYDM_MSG_LEN);
+		phydm_msg = NULL;
+
+		if (val == '1')
+			dvobj->bb_self_diag_en = 1;
+		else
+			dvobj->bb_self_diag_en = 0;
+	} else if (strcmp(type, "reset_drv_counter") == 0) {
+		if (val == '1') {
+			ATOMIC_SET(&rtw_warn_on_cnt, 0);
+#ifdef CONFIG_USB_HCI
+			_rtw_memset(&(dvobj->trx_stats), 0,
+				    sizeof(struct trx_stats));
+#endif
+		}
+		RTW_INFO("driver_warn_on_cnt : %u\n",
+			 ATOMIC_READ(&rtw_warn_on_cnt));
+	}
+	return count;
+}
+#endif
+
+
 /*
 * rtw_adapter_proc:
 * init/deinit when register/unregister net_device
@@ -5324,8 +6102,9 @@ const struct rtw_proc_hdl adapter_proc_hdls[] = {
 #ifdef CONFIG_RTW_MBO
 	RTW_PROC_HDL_SSEQ("non_pref_ch", rtw_mbo_proc_non_pref_chans_get, rtw_mbo_proc_non_pref_chans_set),
 	RTW_PROC_HDL_SSEQ("cell_data", rtw_mbo_proc_cell_data_get, rtw_mbo_proc_cell_data_set),
+	RTW_PROC_HDL_SSEQ("mbo_attr", rtw_mbo_proc_attr_get, rtw_mbo_proc_attr_set),
 #endif
-#ifdef CONFIG_RTW_80211R
+#if defined(CONFIG_IOCTL_CFG80211) && defined(CONFIG_RTW_80211R)
 	RTW_PROC_HDL_SSEQ("ft_flags", rtw_ft_proc_flags_get, rtw_ft_proc_flags_set),
 #endif
 	RTW_PROC_HDL_SSEQ("defs_param", proc_get_defs_param, proc_set_defs_param),
@@ -5343,6 +6122,12 @@ const struct rtw_proc_hdl adapter_proc_hdls[] = {
 	RTW_PROC_HDL_SSEQ("sdio_dbg", proc_get_sdio_dbg, proc_set_sdio_dbg),
 #endif /* DBG_SDIO */
 #endif /* CONFIG_SDIO_HCI */
+#ifdef CONFIG_RTW_IO_RECORDS
+	RTW_PROC_HDL_SEQ("io_records", &seq_ops_io_records, proc_set_io_records),
+	RTW_PROC_HDL_SEQ("io_records_tab", &seq_ops_io_records_tab, proc_set_io_records),
+	RTW_PROC_HDL_SSEQ("io_records_enabled", proc_get_io_records_enabled, NULL),
+	RTW_PROC_HDL_SSEQ("io_records_summary", proc_get_io_records_summary, NULL),
+#endif
 
 	RTW_PROC_HDL_SSEQ("fwdl_test_case", NULL, proc_set_fwdl_test_case),
 	RTW_PROC_HDL_SSEQ("del_rx_ampdu_test_case", NULL, proc_set_del_rx_ampdu_test_case),
@@ -5421,6 +6206,7 @@ const struct rtw_proc_hdl adapter_proc_hdls[] = {
 	RTW_PROC_HDL_SSEQ("btreg_read", proc_get_btreg_read, proc_set_btreg_read),
 	RTW_PROC_HDL_SSEQ("btreg_write", proc_get_btreg_write, proc_set_btreg_write),
 	RTW_PROC_HDL_SSEQ("btc_reduce_wl_txpwr", proc_get_btc_reduce_wl_txpwr, proc_set_btc_reduce_wl_txpwr),
+	RTW_PROC_HDL_SSEQ("btc_set_agc", NULL, proc_set_btc_agc_tbl),
 #ifdef CONFIG_RF4CE_COEXIST
 	RTW_PROC_HDL_SSEQ("rf4ce_state", proc_get_rf4ce_state, proc_set_rf4ce_state),
 #endif
@@ -5488,7 +6274,13 @@ const struct rtw_proc_hdl adapter_proc_hdls[] = {
 #ifdef CONFIG_WOW_KEEP_ALIVE_PATTERN
 	RTW_PROC_HDL_SSEQ("wow_keep_alive_info", proc_dump_wow_keep_alive_info, NULL),
 #endif /*CONFIG_WOW_KEEP_ALIVE_PATTERN*/
-
+#ifdef CONFIG_MDNS_OFFLOAD
+	RTW_PROC_HDL_SSEQ("wow_mdns_resp", proc_get_wow_mdns_resp, proc_set_wow_mdns_resp),
+	RTW_PROC_HDL_SSEQ("wow_mdns_match_criteria", proc_get_wow_mdns_match_criteria, proc_set_wow_mdns_match_criteria),
+	RTW_PROC_HDL_SSEQ("wow_mdns_passthru_list", proc_get_wow_mdns_passthru_list, proc_set_wow_mdns_passthru_list),
+	RTW_PROC_HDL_SSEQ("wow_mdns_offload_state", proc_get_wow_mdns_offload_state, proc_set_wow_mdns_offload_state),
+	RTW_PROC_HDL_SSEQ("wow_mdns_passthru_behavior", proc_get_wow_mdns_passthru_behavior, proc_set_wow_mdns_passthru_behavior),
+#endif
 #endif
 
 #ifdef CONFIG_GPIO_WAKEUP
@@ -5498,7 +6290,11 @@ const struct rtw_proc_hdl adapter_proc_hdls[] = {
 	RTW_PROC_HDL_SSEQ("p2p_wowlan_info", proc_get_p2p_wowlan_info, NULL),
 #endif
 	RTW_PROC_HDL_SSEQ("country_code", proc_get_country_code, proc_set_country_code),
+#if CONFIG_IEEE80211_BAND_6GHZ
+	RTW_PROC_HDL_SSEQ("env", proc_get_env, proc_set_env),
+#endif
 	RTW_PROC_HDL_SSEQ("chan_plan", proc_get_chan_plan, proc_set_chan_plan),
+	RTW_PROC_HDL_SSEQ("chplan_confs", proc_get_chplan_confs, proc_set_chplan_confs),
 	RTW_PROC_HDL_SSEQ("cap_spt_op_class_ch", proc_get_cap_spt_op_class_ch, proc_set_cap_spt_op_class_ch),
 	RTW_PROC_HDL_SSEQ("reg_spt_op_class_ch", proc_get_reg_spt_op_class_ch, proc_set_reg_spt_op_class_ch),
 	RTW_PROC_HDL_SSEQ("cur_spt_op_class_ch", proc_get_cur_spt_op_class_ch, proc_set_cur_spt_op_class_ch),
@@ -5509,6 +6305,9 @@ const struct rtw_proc_hdl adapter_proc_hdls[] = {
 	RTW_PROC_HDL_SSEQ("pre_link_sta", proc_get_pre_link_sta, proc_set_pre_link_sta),
 #endif
 	RTW_PROC_HDL_SSEQ("ch_sel_policy", proc_get_ch_sel_policy, proc_set_ch_sel_policy),
+#ifdef CONFIG_80211D
+	RTW_PROC_HDL_SSEQ("country_ie_slave_records", proc_get_country_ie_slave_records, NULL),
+#endif
 #ifdef CONFIG_DFS_MASTER
 	RTW_PROC_HDL_SSEQ("dfs_test_case", proc_get_dfs_test_case, proc_set_dfs_test_case),
 	RTW_PROC_HDL_SSEQ("update_non_ocp", NULL, proc_set_update_non_ocp),
@@ -5601,6 +6400,7 @@ const struct rtw_proc_hdl adapter_proc_hdls[] = {
 	RTW_PROC_HDL_SSEQ("rx_stat", proc_get_rx_stat, NULL),
 
 	RTW_PROC_HDL_SSEQ("tx_stat", proc_get_tx_stat, NULL),
+	RTW_PROC_HDL_SSEQ("sta_tx_stat", proc_get_sta_tx_stat, proc_set_sta_tx_stat),
 	/**** PHY Capability ****/
 	RTW_PROC_HDL_SSEQ("phy_cap", proc_get_phy_cap, NULL),
 #ifdef CONFIG_80211N_HT
@@ -5626,6 +6426,10 @@ const struct rtw_proc_hdl adapter_proc_hdls[] = {
 	RTW_PROC_HDL_SSEQ("fifo_dump", proc_dump_fifo, proc_set_fifo_info),
 #endif
 	RTW_PROC_HDL_SSEQ("fw_info", proc_get_fw_info, NULL),
+
+#ifdef DBG_FW_POLL
+	RTW_PROC_HDL_SSEQ("fw_poll", proc_get_fw_poll, NULL),
+#endif
 
 #ifdef DBG_XMIT_BLOCK
 	RTW_PROC_HDL_SSEQ("xmit_block", proc_get_xmit_block, proc_set_xmit_block),
@@ -5726,9 +6530,25 @@ const struct rtw_proc_hdl adapter_proc_hdls[] = {
 	RTW_PROC_HDL_SSEQ("wpas_info", proc_get_wpas_info, proc_set_wpas_info),
 	RTW_PROC_HDL_SSEQ("rtw_amsdu_mode", proc_get_amsdu_mode, proc_set_amsdu_mode),
 
+#ifdef CONFIG_ECSA
 #if defined(CONFIG_CONCURRENT_MODE) && defined(CONFIG_AP_MODE)
 	RTW_PROC_HDL_SSEQ("ap_csa_cnt", proc_get_ap_csa_cnt, proc_set_ap_csa_cnt),
 #endif
+#ifdef PRIVATE_R
+	RTW_PROC_HDL_SSEQ("p2p_park_ch", proc_get_p2p_park_ch, proc_set_p2p_park_ch),
+#endif
+#endif
+
+	RTW_PROC_HDL_SSEQ("disconnect_info", proc_get_disconnect_info , proc_set_disconnect_info),
+
+#ifdef CONFIG_BCN_CNT
+	RTW_PROC_HDL_SSEQ("bcn_time", proc_get_bcn_time, NULL),
+	RTW_PROC_HDL_SSEQ("bcn_cnt_trx", proc_get_bcn_cnt_trx, proc_set_bcn_cnt_trx),
+#endif
+#ifdef CONFIG_SELF_DIAG_INFO
+	RTW_PROC_HDL_SSEQ("self_diag_info", proc_get_self_diag_info, proc_set_self_diag_info),
+#endif
+	RTW_PROC_HDL_SSEQ("igi_offset", proc_get_igi_offset, proc_set_igi_offset),
 };
 
 const int adapter_proc_hdls_num = sizeof(adapter_proc_hdls) / sizeof(struct rtw_proc_hdl);
@@ -5843,9 +6663,6 @@ ssize_t proc_set_odm_adaptivity(struct file *file, const char __user *buffer, si
 
 	return count;
 }
-
-static char *phydm_msg = NULL;
-#define PHYDM_MSG_LEN	80*24*4
 
 int proc_get_phydm_cmd(struct seq_file *m, void *v)
 {

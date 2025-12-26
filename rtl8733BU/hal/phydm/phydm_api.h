@@ -196,7 +196,7 @@ phydm_api_set_txagc(void *dm_void, u32 power_index, enum rf_path path,
 
 u8 phydm_api_get_txagc(void *dm_void, enum rf_path path, u8 hw_rate);
 
-#if (RTL8822C_SUPPORT)
+#if (RTL8822C_SUPPORT || RTL8822E_SUPPORT)
 void phydm_shift_rxagc_table(void *dm_void, boolean shift_up, u8 shift);
 #endif
 
@@ -225,4 +225,6 @@ void phydm_mcc_init(void *dm_void);
 void phydm_mcc_switch(void *dm_void);
 #endif /*#ifdef CONFIG_MCC_DM*/
 
+void phydm_gpio_ctrl_dbg(void *dm_void, char input[][16], u32 *_used,
+			 char *output, u32 *_out_len);
 #endif

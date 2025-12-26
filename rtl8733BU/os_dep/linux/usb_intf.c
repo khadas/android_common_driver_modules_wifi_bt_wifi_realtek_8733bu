@@ -15,6 +15,7 @@
 #define _HCI_INTF_C_
 
 #include <drv_types.h>
+#include <rtw_io_records.h>
 #include <hal_data.h>
 
 #include <platform_ops.h>
@@ -55,25 +56,20 @@ static void rtw_dev_shutdown(struct device *dev)
 		dvobj = usb_get_intfdata(usb_intf);
 		if (dvobj) {
 			adapter = dvobj_get_primary_adapter(dvobj);
-			dvobj->dev_shutting_down = _TRUE;
 			if (adapter) {
 				if (!rtw_is_surprise_removed(adapter)) {
 					#ifdef CONFIG_WOWLAN
 					struct pwrctrl_priv *pwrctl = adapter_to_pwrctl(adapter);
-					#endif
-
-					if (!rtw_is_hw_init_completed(adapter)) {
-						RTW_INFO("hardware init not yet done\n");
-						return;
-					}
-					_enter_critical_mutex(&dvobj->sreset_mutex, NULL);
-					#ifdef CONFIG_WOWLAN
 
 					#ifdef CONFIG_GPIO_WAKEUP
 					/*default wake up pin change to BT*/
 					RTW_INFO("%s:default wake up pin change to BT\n", __FUNCTION__);
 					rtw_hal_switch_gpio_wl_ctrl(adapter, pwrctl->wowlan_gpio_index, _FALSE);
 					#endif /* CONFIG_GPIO_WAKEUP */
+
+					#ifdef CONFIG_BCN_CNT
+					rtw_hal_switch_gpio_wl_ctrl(adapter, BCN_CNT_GPIO_IDX, _FALSE);
+					#endif
 
 					if (pwrctl->wowlan_mode == _TRUE)
 						RTW_PRINT("%s wowlan_mode ==_TRUE do not run rtw_hal_deinit()\n", __FUNCTION__);
@@ -100,7 +96,6 @@ static void rtw_dev_shutdown(struct device *dev)
 						rtw_hal_deinit(adapter);
 						rtw_set_surprise_removed(adapter);
 					}
-					_exit_critical_mutex(&dvobj->sreset_mutex, NULL );
 				}
 			}
 			ATOMIC_SET(&dvobj->continual_io_error, MAX_CONTINUAL_IO_ERR + 1);
@@ -277,6 +272,8 @@ static struct usb_device_id rtw_usb_id_tbl[] = {
 	/*=== Realtek demoboard ===*/
 	{USB_DEVICE_AND_INTERFACE_INFO(USB_VENDER_ID_REALTEK, 0xF192, 0xff, 0xff, 0xff), .driver_info = RTL8192F}, /* 8192FU 2*2 */
 	{USB_DEVICE_AND_INTERFACE_INFO(USB_VENDER_ID_REALTEK, 0xA725, 0xff, 0xff, 0xff), .driver_info = RTL8192F}, /* 8725AU 2*2 */
+	/*=== Customer ID ===*/
+	{USB_DEVICE(0x0b05, 0x18f1), .driver_info = RTL8192F}, /* ASUS USB-N13 C1 */
 #endif
 
 #ifdef CONFIG_RTL8821C
@@ -320,6 +317,13 @@ static struct usb_device_id rtw_usb_id_tbl[] = {
 	{USB_DEVICE_AND_INTERFACE_INFO(USB_VENDER_ID_REALTEK, 0xF72B, 0xff, 0xff, 0xff), .driver_info = RTL8733B}, /* USB Single-fuction, WiFi only */
 #endif
 
+#ifdef CONFIG_RTL8822E
+	/*=== Realtek demoboard ===*/
+	{USB_DEVICE_AND_INTERFACE_INFO(USB_VENDER_ID_REALTEK, 0xE822, 0xff, 0xff, 0xff), .driver_info = RTL8822E}, /* Default ID for USB multi-function */
+	{USB_DEVICE_AND_INTERFACE_INFO(USB_VENDER_ID_REALTEK, 0xA82A, 0xff, 0xff, 0xff), .driver_info = RTL8822E}, /* Default ID for USB multi-function */
+#endif /* CONFIG_RTL8822E */
+
+
 	{}	/* Terminating entry */
 };
 
@@ -357,10 +361,10 @@ struct rtw_usb_drv usb_drv = {
 	.usbdrv.reset_resume   = rtw_resume,
 #endif
 
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 19))
-	.usbdrv.drvwrap.driver.shutdown = rtw_dev_shutdown,
-#else
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)) || (LINUX_VERSION_CODE < KERNEL_VERSION(2, 6, 19))
 	.usbdrv.driver.shutdown = rtw_dev_shutdown,
+#else
+	.usbdrv.drvwrap.driver.shutdown = rtw_dev_shutdown,
 #endif
 };
 
@@ -527,7 +531,17 @@ static void rtw_decide_chip_type_by_usb_info(struct dvobj_priv *pdvobjpriv, cons
 	if (pdvobjpriv->chip_type == RTL8733B)
 		rtl8733bu_set_hw_type(pdvobjpriv);
 #endif /* CONFIG_RTL8733B */
+
+#ifdef CONFIG_RTL8822E
+	if (pdvobjpriv->chip_type == RTL8822E)
+		rtl8822eu_set_hw_type(pdvobjpriv);
+#endif /* CONFIG_RTL8822E */
+
 }
+
+#ifdef CONFIG_BCN_CNT
+extern int rtw_bcn_cnt_trx_switch;
+#endif
 
 static struct dvobj_priv *usb_dvobj_init(struct usb_interface *usb_intf, const struct usb_device_id *pdid)
 {
@@ -590,6 +604,11 @@ static struct dvobj_priv *usb_dvobj_init(struct usb_interface *usb_intf, const s
 	piface_desc = &phost_iface->desc;
 
 	pdvobjpriv->nr_endpoint = piface_desc->bNumEndpoints;
+	if (pdvobjpriv->nr_endpoint > MAX_ENDPOINT_NUM) {
+		RTW_ERR("USB EP_Number : %d > RT DEF-MAX_EP_NUM :%d\n",
+			pdvobjpriv->nr_endpoint, MAX_ENDPOINT_NUM);
+		goto free_dvobj;
+	}
 
 	/* RTW_INFO("\ndump usb_endpoint_descriptor:\n"); */
 
@@ -609,14 +628,29 @@ static struct dvobj_priv *usb_dvobj_init(struct usb_interface *usb_intf, const s
 			/* RTW_INFO("bSynchAddress=%x\n",pendp_desc->bSynchAddress); */
 
 			if (RT_usb_endpoint_is_bulk_in(pendp_desc)) {
+				if (pdvobjpriv->RtNumInPipes == MAX_BULKIN_NUM) {
+					RTW_ERR("USB IN EP_Number exceeds RT DEF-MAX_IN_EP_NUM :%d\n",
+						MAX_BULKIN_NUM);
+					goto free_dvobj;
+				}
 				RTW_INFO("RT_usb_endpoint_is_bulk_in = %x\n", RT_usb_endpoint_num(pendp_desc));
 				pdvobjpriv->RtInPipe[pdvobjpriv->RtNumInPipes] = RT_usb_endpoint_num(pendp_desc);
 				pdvobjpriv->RtNumInPipes++;
 			} else if (RT_usb_endpoint_is_int_in(pendp_desc)) {
+				if (pdvobjpriv->RtNumInPipes == MAX_BULKIN_NUM) {
+					RTW_ERR("USB IN EP_Number exceeds RT DEF-MAX_IN_EP_NUM :%d\n",
+						MAX_BULKIN_NUM);
+					goto free_dvobj;
+				}
 				RTW_INFO("RT_usb_endpoint_is_int_in = %x, Interval = %x\n", RT_usb_endpoint_num(pendp_desc), pendp_desc->bInterval);
 				pdvobjpriv->RtInPipe[pdvobjpriv->RtNumInPipes] = RT_usb_endpoint_num(pendp_desc);
 				pdvobjpriv->RtNumInPipes++;
 			} else if (RT_usb_endpoint_is_bulk_out(pendp_desc)) {
+				if (pdvobjpriv->RtNumOutPipes == MAX_BULKOUT_NUM) {
+					RTW_ERR("USB OUT EP_Number exceeds RT DEF-MAX_OUT_EP_NUM :%d\n",
+						MAX_BULKOUT_NUM);
+					goto free_dvobj;
+				}
 				RTW_INFO("RT_usb_endpoint_is_bulk_out = %x\n", RT_usb_endpoint_num(pendp_desc));
 				pdvobjpriv->RtOutPipe[pdvobjpriv->RtNumOutPipes] = RT_usb_endpoint_num(pendp_desc);
 				pdvobjpriv->RtNumOutPipes++;
@@ -661,6 +695,10 @@ static struct dvobj_priv *usb_dvobj_init(struct usb_interface *usb_intf, const s
 		goto free_dvobj;
 	}
 
+#ifdef CONFIG_BCN_CNT
+	pdvobjpriv->bcn_cnt_trx_switch = rtw_bcn_cnt_trx_switch;
+#endif
+
 	/*step 1-1., decide the chip_type via driver_info*/
 	pdvobjpriv->interface_type = RTW_USB;
 	rtw_decide_chip_type_by_usb_info(pdvobjpriv, pdid);
@@ -670,6 +708,10 @@ static struct dvobj_priv *usb_dvobj_init(struct usb_interface *usb_intf, const s
 	rtw_reset_continual_io_error(pdvobjpriv);
 
 	usb_get_dev(pusbd);
+
+#ifdef CONFIG_SELF_DIAG_INFO
+	_rtw_memset(&(pdvobjpriv->trx_stats), 0, sizeof(struct trx_stats));
+#endif
 
 	status = _SUCCESS;
 
@@ -808,6 +850,11 @@ u8 rtw_set_hal_ops(_adapter *padapter)
 	if (rtw_get_chip_type(padapter) == RTL8733B)
 		rtl8733bu_set_hal_ops(padapter);
 #endif /* CONFIG_RTL8733B */
+
+#ifdef CONFIG_RTL8822E
+	if (rtw_get_chip_type(padapter) == RTL8822E)
+		rtl8822eu_set_hal_ops(padapter);
+#endif /* CONFIG_RTL8822E */
 
 	if (_FAIL == rtw_hal_ops_check(padapter))
 		return _FAIL;
@@ -1130,6 +1177,7 @@ _adapter *rtw_usb_primary_adapter_init(struct dvobj_priv *dvobj,
 #else
 	padapter->hw_port = HW_PORT0;
 #endif
+	padapter->adapter_link.adapter = padapter;
 
 	/* step init_io_priv */
 	if (rtw_init_io_priv(padapter, usb_set_intf_ops) == _FAIL)
@@ -1322,7 +1370,9 @@ static int rtw_drv_init(struct usb_interface *pusb_intf, const struct usb_device
 #ifdef CONFIG_GLOBAL_UI_PID
 	if (ui_pid[1] != 0) {
 		RTW_INFO("ui_pid[1]:%d\n", ui_pid[1]);
+#ifndef CONFIG_DISABLE_KILLPID
 		rtw_signal_process(ui_pid[1], SIGUSR2);
+#endif
 	}
 #endif
 
@@ -1466,6 +1516,7 @@ static int __init rtw_drv_entry(void)
 #endif
 	rtw_ndev_notifier_register();
 	rtw_inetaddr_notifier_register();
+	rtw_usb_io_records_init();
 
 	ret = usb_register(&usb_drv.usbdrv);
 
@@ -1479,6 +1530,7 @@ static int __init rtw_drv_entry(void)
 #endif
 		rtw_ndev_notifier_unregister();
 		rtw_inetaddr_notifier_unregister();
+		rtw_usb_io_records_deinit();
 		goto exit;
 	}
 
@@ -1505,6 +1557,7 @@ static void __exit rtw_drv_halt(void)
 #endif
 	rtw_ndev_notifier_unregister();
 	rtw_inetaddr_notifier_unregister();
+	rtw_usb_io_records_deinit();
 
 	RTW_PRINT("module exit success\n");
 

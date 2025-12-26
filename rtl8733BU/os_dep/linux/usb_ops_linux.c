@@ -17,6 +17,392 @@
 #include <drv_types.h>
 #include <hal_data.h>
 #include <rtw_sreset.h>
+#include <rtw_io_records.h>
+
+#ifdef CONFIG_RTW_IO_RECORDS
+enum usb_type {
+	USB_IO_RECORD_REG_READ,
+	USB_IO_RECORD_REG_WRITE,
+	USB_IO_RECORD_WRITE_PORT,
+	USB_IO_RECORD_READ_PORT,
+};
+
+static const char *usb_type_str[] = {
+	[USB_IO_RECORD_REG_READ]	= "read",
+	[USB_IO_RECORD_REG_WRITE]	= "write",
+	[USB_IO_RECORD_WRITE_PORT]	= "TX",
+	[USB_IO_RECORD_READ_PORT]	= "RX",
+};
+
+_lock io_record_usb_lock;
+
+#define DECLARE_IO_RECORD_USB_IRQL(__irqL) _irqL __irqL
+
+#define dbg_rtw_io_record_usb_lock(_lock, _irqL) \
+	_enter_critical(_lock, _irqL)
+
+#define dbg_rtw_io_record_usb_unlock(_lock, _irqL) \
+	_exit_critical(_lock, _irqL)
+
+#define dbg_rtw_io_record_fill_n_usb_io(_r, _type, _addr, _cnt, _err, _data) \
+		if (_type == REALTEK_USB_VENQT_READ) { dbg_rtw_io_record_fill_n(_r, USB_IO_RECORD_REG_READ, _addr, _cnt, _err, _data); } \
+		else { dbg_rtw_io_record_fill_n(_r, USB_IO_RECORD_REG_WRITE, _addr, _cnt, _err, _data); }
+
+#define dbg_rtw_io_record_fill_n_usb_trx(_r, _type, _bulkid, _cnt, _err) \
+		do { \
+			if (_r) { \
+				(_r)->type = _type; \
+				if (_type == USB_IO_RECORD_WRITE_PORT) { \
+					(_r)->etime = rtw_sptime_get_raw(); \
+				} \
+				(_r)->addr = _bulkid; \
+				(_r)->cnt = _cnt; \
+				(_r)->err = _err; \
+				__dbg_rtw_io_record_fill_cpu_info(_r); \
+				__dbg_rtw_io_record_warn(_r); \
+			} \
+		} while (0)
+
+#define USB_R_TITLE_PRE "=================== USB I/O records =======================\n"
+#define USB_R_TITLE_FMT \
+		USB_R_TITLE_PRE \
+		"%-9s %-11s %-5s %-7s %-5s %-6s"
+#define USB_R_TITLE_TFMT \
+		USB_R_TITLE_PRE \
+		"%s\t%s\t\t%s\t%s\t%s\t%s"
+#define USB_R_TITLE_ARG , "seq", "io_time", "type", "addr", "size", "status"
+#define USB_IO_R_VALUE_FMT "%9zu %lld.%09lld %-5s 0x%05x %5u %6d"
+#define USB_IO_R_VALUE_TFMT "%zu\t%lld.%09lld\t%s\t0x%05x\t%u\t%d"
+#define USB_IO_R_VALUE_ARG \
+		, seq \
+		, rtw_sptime_diff_ns(r->stime, r->etime) / 1000000000, rtw_sptime_diff_ns(r->stime, r->etime) % 1000000000 \
+		, usb_type_str[r->type] \
+		, r->addr, r->cnt, r->err
+
+#define USB_TRX_R_VALUE_FMT "%9zu %lld.%09lld %-5s %s%02d %5u %6d"
+#define USB_TRX_R_VALUE_TFMT "%zu\t%lld.%09lld\t%s\t%s%02d\t%u\t%d"
+#define USB_TRX_R_VALUE_ARG \
+		, seq \
+		, (r->type == USB_IO_RECORD_WRITE_PORT) ? rtw_sptime_diff_ns(r->stime, r->etime) / 1000000000 : 0 \
+		, (r->type == USB_IO_RECORD_WRITE_PORT) ? rtw_sptime_diff_ns(r->stime, r->etime) % 1000000000 : 0 \
+		, usb_type_str[r->type] \
+		, (r->type == USB_IO_RECORD_WRITE_PORT) ? "bkout" : " bkin", r->addr \
+		, r->cnt, r->err
+
+#if DBG_RTW_IO_RECORD_DATA_LEN
+#define USB_R_TITLE_FMT_DATA " %-2s %-2s %-2s %-2s"
+#define USB_R_TITLE_TFMT_DATA "\t%s\t%s\t%s\t%s"
+#define USB_R_TITLE_ARG_DATA , "d0", "d1", "d2", "d3"
+#define USB_R_VALUE_FMT_DATA " %02x %02x %02x %02x"
+#define USB_R_VALUE_TFMT_DATA "\t%02x\t%02x\t%02x\t%02x"
+#define USB_R_VALUE_ARG_DATA  ,  r->cnt > 0 ? r->data[0] : 0, r->cnt > 1 ? r->data[1] : 0, r->cnt > 2 ? r->data[2] : 0, r->cnt > 3 ? r->data[3] : 0
+#else
+#define USB_R_TITLE_FMT_DATA ""
+#define USB_R_TITLE_TFMT_DATA ""
+#define USB_R_TITLE_ARG_DATA
+#define USB_R_VALUE_FMT_DATA ""
+#define USB_R_VALUE_TFMT_DATA ""
+#define USB_R_VALUE_ARG_DATA
+#endif
+
+#if DBG_RTW_IO_RECORD_TASK_INFO
+#define USB_R_TITLE_FMT_TASK_INFO " %-15s %-3s"
+#define USB_R_TITLE_TFMT_TASK_INFO "\t%s\t%s"
+#define USB_R_TITLE_ARG_TASK_INFO , "task_comm", "cpu"
+#define USB_IO_R_VALUE_FMT_TASK_INFO " %-15s %-3d"
+#define USB_IO_R_VALUE_TFMT_TASK_INFO "\t%s\t%d"
+#define USB_IO_R_VALUE_ARG_TASK_INFO , r->task_comm, r->cpu
+#define USB_TRX_R_VALUE_FMT_TASK_INFO " --------------- %-3d"
+#define USB_TRX_R_VALUE_TFMT_TASK_INFO "\t---------------\t%d"
+#define USB_TRX_R_VALUE_ARG_TASK_INFO , r->cpu
+#else
+#define USB_R_TITLE_FMT_TASK_INFO ""
+#define USB_R_TITLE_TFMT_TASK_INFO ""
+#define USB_R_TITLE_ARG_TASK_INFO
+#define USB_IO_R_VALUE_FMT_TASK_INFO ""
+#define USB_IO_R_VALUE_TFMT_TASK_INFO ""
+#define USB_IO_R_VALUE_ARG_TASK_INFO
+#define USB_TRX_R_VALUE_FMT_TASK_INFO ""
+#define USB_TRX_R_VALUE_TFMT_TASK_INFO ""
+#define USB_TRX_R_VALUE_ARG_TASK_INFO
+#endif
+static void usb_io_record_title_dump_tab(void *sel)
+{
+	RTW_PRINT_SEL(sel, USB_R_TITLE_TFMT
+		USB_R_TITLE_TFMT_DATA
+		USB_R_TITLE_TFMT_TASK_INFO
+		"\n"
+		USB_R_TITLE_ARG
+		USB_R_TITLE_ARG_DATA
+		USB_R_TITLE_ARG_TASK_INFO
+		);
+}
+
+static void usb_io_record_value_dump_tab(void *sel, struct rtw_io_record *r, size_t seq)
+{
+	if (r->type == USB_IO_RECORD_REG_READ || r->type == USB_IO_RECORD_REG_WRITE) {
+		RTW_PRINT_SEL(sel, USB_IO_R_VALUE_TFMT
+			USB_R_VALUE_TFMT_DATA
+			USB_IO_R_VALUE_TFMT_TASK_INFO
+			"\n"
+			USB_IO_R_VALUE_ARG
+			USB_R_VALUE_ARG_DATA
+			USB_IO_R_VALUE_ARG_TASK_INFO
+		);
+	} else {
+		RTW_PRINT_SEL(sel, USB_TRX_R_VALUE_TFMT
+			"\t--\t--\t--\t--"
+			USB_TRX_R_VALUE_TFMT_TASK_INFO
+			"\n"
+			USB_TRX_R_VALUE_ARG
+			USB_TRX_R_VALUE_ARG_TASK_INFO
+		);
+	}
+}
+
+static void usb_io_record_title_dump(void *sel)
+{
+	RTW_PRINT_SEL(sel, USB_R_TITLE_FMT
+		USB_R_TITLE_FMT_DATA
+		USB_R_TITLE_FMT_TASK_INFO
+		"\n"
+		USB_R_TITLE_ARG
+		USB_R_TITLE_ARG_DATA
+		USB_R_TITLE_ARG_TASK_INFO
+	);
+}
+
+static void usb_io_record_value_dump(void *sel, struct rtw_io_record *r, size_t seq)
+{
+	if ((r->type == USB_IO_RECORD_REG_READ) || (r->type == USB_IO_RECORD_REG_WRITE)) {
+		RTW_PRINT_SEL(sel, USB_IO_R_VALUE_FMT
+			USB_R_VALUE_FMT_DATA
+			USB_IO_R_VALUE_FMT_TASK_INFO
+			"\n"
+			USB_IO_R_VALUE_ARG
+			USB_R_VALUE_ARG_DATA
+			USB_IO_R_VALUE_ARG_TASK_INFO
+		);
+	} else {
+		RTW_PRINT_SEL(sel, USB_TRX_R_VALUE_FMT
+			" -- -- -- --"
+			USB_TRX_R_VALUE_FMT_TASK_INFO
+			"\n"
+			USB_TRX_R_VALUE_ARG
+			USB_TRX_R_VALUE_ARG_TASK_INFO
+		);
+	}
+}
+
+typedef void (*usb_rec_title_dump)(void *);
+typedef void (*usb_rec_value_dump)(void *, struct rtw_io_record *, size_t);
+
+void rtw_usb_io_records_dump_title(void *sel, bool tab)
+{
+	usb_rec_title_dump title_dump = tab ? usb_io_record_title_dump_tab : usb_io_record_title_dump;
+
+	title_dump(sel);
+}
+
+void rtw_usb_io_records_dump_value_by_seq(void *sel, bool tab, size_t seq)
+{
+	size_t oldest_pos = dbg_rtw_io_records.record[dbg_rtw_io_records.pos].valid ? dbg_rtw_io_records.pos : 0;
+	struct rtw_io_record *record = &dbg_rtw_io_records.record[(oldest_pos + seq) % dbg_rtw_io_records.record_num];
+
+	usb_rec_value_dump value_dump = tab ? usb_io_record_value_dump_tab : usb_io_record_value_dump;
+
+	if (record->valid)
+		value_dump(sel, record, seq);
+}
+
+struct usb_io_records_summary {
+	sysptime stime;
+	sysptime etime;
+
+	size_t read_io_num;
+	size_t write_io_num;
+	size_t tx_io_num;
+
+	sysptime read_io_int_total;
+	sysptime read_io_int_min;
+	sysptime read_io_int_max;
+	sysptime read_io_int_avg;
+	sysptime write_io_int_total;
+	sysptime write_io_int_min;
+	sysptime write_io_int_max;
+	sysptime write_io_int_avg;
+	sysptime tx_io_int_total;
+	sysptime tx_io_int_min;
+	sysptime tx_io_int_max;
+	sysptime tx_io_int_avg;
+
+	u32 read_io_min_addr;
+	u32 read_io_max_addr;
+	u32 write_io_min_addr;
+	u32 write_io_max_addr;
+};
+
+void rtw_usb_io_records_summary_dump(void *sel)
+{
+	struct usb_io_records_summary data;
+	struct rtw_io_record *record;
+	sysptime io_time;
+	size_t oldest_pos = dbg_rtw_io_records.record[dbg_rtw_io_records.pos].valid ? dbg_rtw_io_records.pos : 0;
+	size_t i;
+
+	_rtw_memset(&data, 0, sizeof(data));
+	data.read_io_int_total = rtw_sptime_zero();
+	data.read_io_int_min = rtw_sptime_zero();
+	data.read_io_int_max = rtw_sptime_zero();
+	data.read_io_int_avg = rtw_sptime_zero();
+	data.write_io_int_total = rtw_sptime_zero();
+	data.write_io_int_min = rtw_sptime_zero();
+	data.write_io_int_max = rtw_sptime_zero();
+	data.write_io_int_avg = rtw_sptime_zero();
+	data.tx_io_int_total = rtw_sptime_zero();
+	data.tx_io_int_min = rtw_sptime_zero();
+	data.tx_io_int_max = rtw_sptime_zero();
+	data.tx_io_int_avg = rtw_sptime_zero();
+
+	for (i = 0; i < dbg_rtw_io_records.record_num; i++) {
+		record = &dbg_rtw_io_records.record[(oldest_pos + i) % dbg_rtw_io_records.record_num];
+		if (!record->valid)
+			break;
+
+		io_time = rtw_sptime_diff_ns(record->stime, record->etime);
+
+		switch (record->type) {
+			case USB_IO_RECORD_REG_READ:
+				data.read_io_num++;
+				data.read_io_int_total += io_time;
+
+				if (data.read_io_num == 1) {
+					data.read_io_int_max = io_time;
+					data.read_io_min_addr = record->addr;
+					data.read_io_int_min = io_time;
+					data.read_io_max_addr = record->addr;
+				} else {
+					if (io_time < data.read_io_int_min) {
+						data.read_io_int_min = io_time;
+						data.read_io_min_addr = record->addr;
+					} else if (io_time > data.read_io_int_max) {
+						data.read_io_int_max = io_time;
+						data.read_io_max_addr = record->addr;
+					}
+				}
+				break;
+			case USB_IO_RECORD_REG_WRITE:
+				data.write_io_num++;
+				data.write_io_int_total += io_time;
+
+				if (data.write_io_num == 1) {
+					data.write_io_int_max = io_time;
+					data.write_io_min_addr = record->addr;
+					data.write_io_int_min = io_time;
+					data.write_io_max_addr = record->addr;
+				} else {
+					if (io_time < data.write_io_int_min) {
+						data.write_io_int_min = io_time;
+						data.write_io_min_addr = record->addr;
+					} else if (io_time > data.write_io_int_max) {
+						data.write_io_int_max = io_time;
+						data.write_io_max_addr = record->addr;
+					}
+				}
+				break;
+			case USB_IO_RECORD_WRITE_PORT:
+				data.tx_io_num++;
+				data.tx_io_int_total += io_time;
+
+				if (data.tx_io_num == 1) {
+					data.tx_io_int_max = io_time;
+					data.tx_io_int_min = io_time;
+				} else {
+					if (io_time < data.tx_io_int_min)
+						data.tx_io_int_min = io_time;
+					else if (io_time > data.tx_io_int_max)
+						data.tx_io_int_max = io_time;
+				}
+				break;
+			default:
+				break;
+		}
+
+	}
+
+	if (data.read_io_num > 0)
+		data.read_io_int_avg = rtw_ns_to_sptime(rtw_sptime_to_ns(data.read_io_int_total) / data.read_io_num);
+	if (data.write_io_num > 0)
+		data.write_io_int_avg = rtw_ns_to_sptime(rtw_sptime_to_ns(data.write_io_int_total) / data.write_io_num);
+	if (data.tx_io_num > 0)
+		data.tx_io_int_avg = rtw_ns_to_sptime(rtw_sptime_to_ns(data.tx_io_int_total) / data.tx_io_num);
+
+	RTW_PRINT_SEL(sel,
+		"=====================================\n"
+		" read I/O total: %lld.%09lld\n"
+		"            min: %lld.%09lld (addr:0x%05x)\n"
+		"            max: %lld.%09lld (addr:0x%05x)\n"
+		"            avg: %lld.%09lld\n"
+		"=====================================\n"
+		"write I/O total: %lld.%09lld\n"
+		"            min: %lld.%09lld (addr:0x%05x)\n"
+		"            max: %lld.%09lld (addr:0x%05x)\n"
+		"            avg: %lld.%09lld\n"
+		"=====================================\n"
+		"       TX total: %lld.%09lld\n"
+		"            min: %lld.%09lld\n"
+		"            max: %lld.%09lld\n"
+		"            avg: %lld.%09lld\n"
+		, rtw_sptime_to_ns(data.read_io_int_total) / 1000000000, rtw_sptime_to_ns(data.read_io_int_total) % 1000000000
+		, rtw_sptime_to_ns(data.read_io_int_min) / 1000000000, rtw_sptime_to_ns(data.read_io_int_min) % 1000000000, data.read_io_min_addr
+		, rtw_sptime_to_ns(data.read_io_int_max) / 1000000000, rtw_sptime_to_ns(data.read_io_int_max) % 1000000000, data.read_io_max_addr
+		, rtw_sptime_to_ns(data.read_io_int_avg) / 1000000000, rtw_sptime_to_ns(data.read_io_int_avg) % 1000000000
+		, rtw_sptime_to_ns(data.write_io_int_total) / 1000000000, rtw_sptime_to_ns(data.write_io_int_total) % 1000000000
+		, rtw_sptime_to_ns(data.write_io_int_min) / 1000000000, rtw_sptime_to_ns(data.write_io_int_min) % 1000000000, data.write_io_min_addr
+		, rtw_sptime_to_ns(data.write_io_int_max) / 1000000000, rtw_sptime_to_ns(data.write_io_int_max) % 1000000000, data.write_io_max_addr
+		, rtw_sptime_to_ns(data.write_io_int_avg) / 1000000000, rtw_sptime_to_ns(data.write_io_int_avg) % 1000000000
+		, rtw_sptime_to_ns(data.tx_io_int_total) / 1000000000, rtw_sptime_to_ns(data.tx_io_int_total) % 1000000000
+		, rtw_sptime_to_ns(data.tx_io_int_min) / 1000000000, rtw_sptime_to_ns(data.tx_io_int_min) % 1000000000
+		, rtw_sptime_to_ns(data.tx_io_int_max) / 1000000000, rtw_sptime_to_ns(data.tx_io_int_max) % 1000000000
+		, rtw_sptime_to_ns(data.tx_io_int_avg) / 1000000000, rtw_sptime_to_ns(data.tx_io_int_avg) % 1000000000
+	);
+}
+
+void rtw_usb_io_records_claim_and_enable(struct dvobj_priv *d, bool enable)
+{
+	DECLARE_IO_RECORD_USB_IRQL(irqL);
+	RTW_INFO("%s enable:%d\n", __func__, enable);
+
+#if !CONFIG_RTW_IO_RECORDS_STATIC
+	if (!dbg_rtw_io_records.record)
+		RTW_ERR("%s io record is not allocated !", __func__);
+	else
+#endif
+	{
+		dbg_rtw_io_record_usb_lock(&io_record_usb_lock, &irqL);
+		dbg_rtw_io_records.enable = enable;
+		dbg_rtw_io_record_usb_unlock(&io_record_usb_lock, &irqL);
+	}
+}
+
+void rtw_usb_io_records_init(void)
+{
+	rtw_io_records_init();
+	_rtw_spinlock_init(&io_record_usb_lock);
+}
+
+void rtw_usb_io_records_deinit(void)
+{
+	rtw_io_records_deinit();
+	_rtw_spinlock_free(&io_record_usb_lock);
+}
+#else
+#define DECLARE_IO_RECORD_USB_IRQL(__irqL) do {} while (0)
+#define dbg_rtw_io_record_usb_lock(_lock, _irqL) do {} while (0)
+#define dbg_rtw_io_record_usb_unlock(_lock, _irqL) do {} while (0)
+#define dbg_rtw_io_record_fill_n_usb_io(_r, _type, _addr, _cnt, _err, _data) do {} while (0)
+#define dbg_rtw_io_record_fill_n_usb_trx(_r, _type, _bulkid, _cnt, _err) do {} while (0)
+#endif
 
 struct rtw_async_write_data {
 	u8 data[VENDOR_CMD_MAX_DATA_LEN];
@@ -38,7 +424,8 @@ int usbctrl_vendorreq(struct intf_hdl *pintfhdl, u8 request, u16 value, u16 inde
 	u8 *pIo_buf;
 	int vendorreq_times = 0;
 
-#if (defined(CONFIG_RTL8822B) || defined(CONFIG_RTL8821C)) || defined(CONFIG_RTL8822C)
+#if (defined(CONFIG_RTL8822B) || defined(CONFIG_RTL8821C)) \
+	|| defined(CONFIG_RTL8822C) || defined(CONFIG_RTL8822E)
 #define REG_ON_SEC 0x00
 #define REG_OFF_SEC 0x01
 #define REG_LOCAL_SEC 0x02
@@ -52,6 +439,8 @@ int usbctrl_vendorreq(struct intf_hdl *pintfhdl, u8 request, u16 value, u16 inde
 	u8 tmp_buf[MAX_USB_IO_CTL_SIZE];
 	#endif
 #endif
+	DECLARE_DBG_RTW_IO_RECORD_P(record_r);
+	DECLARE_IO_RECORD_USB_IRQL(record_irqL);
 
 	/* RTW_INFO("%s %s:%d\n",__FUNCTION__, current->comm, current->pid); */
 
@@ -78,6 +467,8 @@ int usbctrl_vendorreq(struct intf_hdl *pintfhdl, u8 request, u16 value, u16 inde
 	#ifdef CONFIG_USB_VENDOR_REQ_BUFFER_DYNAMIC_ALLOCATE
 	tmp_buf = rtw_malloc((u32) len + ALIGNMENT_UNIT);
 	tmp_buflen = (u32)len + ALIGNMENT_UNIT;
+	#else /* use stack memory */
+	tmp_buflen = MAX_USB_IO_CTL_SIZE;
 	#endif
 
 	/* Added by Albert 2010/02/09 */
@@ -104,7 +495,12 @@ int usbctrl_vendorreq(struct intf_hdl *pintfhdl, u8 request, u16 value, u16 inde
 			_rtw_memcpy(pIo_buf, pdata, len);
 		}
 
+		dbg_rtw_io_record_usb_lock(&io_record_usb_lock, &record_irqL);
+		dbg_rtw_io_record_get_and_advance(record_r);
+		dbg_rtw_io_record_usb_unlock(&io_record_usb_lock, &record_irqL);
+		dbg_rtw_io_record_fill_stime(record_r);
 		status = rtw_usb_control_msg(udev, pipe, request, reqtype, value, index, pIo_buf, len, RTW_USB_CONTROL_MSG_TIMEOUT);
+		dbg_rtw_io_record_fill_n_usb_io(record_r, reqtype, (u32)value, (u32)len, status, pIo_buf);
 
 		if (status == len) {  /* Success this control transfer. */
 			rtw_reset_continual_io_error(pdvobjpriv);
@@ -166,7 +562,8 @@ int usbctrl_vendorreq(struct intf_hdl *pintfhdl, u8 request, u16 value, u16 inde
 
 	}
 
-#if (defined(CONFIG_RTL8822B) || defined(CONFIG_RTL8821C)) || defined(CONFIG_RTL8822C)
+#if (defined(CONFIG_RTL8822B) || defined(CONFIG_RTL8821C)) \
+	|| defined(CONFIG_RTL8822C) || defined(CONFIG_RTL8822E)
 	if (value < 0xFE00) {
 		if (value <= 0xff)
 			current_reg_sec = REG_ON_SEC;
@@ -436,8 +833,15 @@ static void usb_write_port_complete(struct urb *purb, struct pt_regs *regs)
 	_adapter	*padapter = pxmitbuf->padapter;
 	struct xmit_priv	*pxmitpriv = &padapter->xmitpriv;
 	/* struct pkt_attrib *pattrib = &pxmitframe->attrib; */
+#if defined(CONFIG_SELF_DIAG_INFO) || defined(CONFIG_RTW_IO_RECORDS)
+	u8 bulkout_id = 0;
 
-
+#ifdef RTW_HALMAC
+	bulkout_id = pxmitbuf->bulkout_id;
+#else
+	bulkout_id = pxmitbuf->flags;
+#endif
+#endif
 	switch (pxmitbuf->flags) {
 	case VO_QUEUE_INX:
 		pxmitpriv->voq_cnt--;
@@ -508,10 +912,19 @@ static void usb_write_port_complete(struct urb *purb, struct pt_regs *regs)
 	}
 
 
-	if (purb->status == 0) {
+	dbg_rtw_io_record_fill_n_usb_trx(pxmitbuf->record, USB_IO_RECORD_WRITE_PORT, (u32)bulkout_id, purb->actual_length, purb->status);
 
+	if (purb->status == 0) {
+#ifdef CONFIG_SELF_DIAG_INFO
+		if (bulkout_id < TX_STATS_MAX_NUM)
+			padapter->dvobj->trx_stats.tx_complete_cnt[bulkout_id]++;
+#endif
 	} else {
 		RTW_INFO("###=> urb_write_port_complete status(%d)\n", purb->status);
+#ifdef CONFIG_SELF_DIAG_INFO
+		if (bulkout_id < TX_STATS_MAX_NUM)
+			padapter->dvobj->trx_stats.tx_complete_fail[bulkout_id]++;
+#endif
 		if ((purb->status == -EPIPE) || (purb->status == -EPROTO)) {
 			/* usb_clear_halt(pusbdev, purb->pipe);	 */
 			/* msleep(10); */
@@ -575,6 +988,11 @@ u32 usb_write_port(struct intf_hdl *pintfhdl, u32 addr, u32 cnt, u8 *wmem)
 	struct xmit_buf *pxmitbuf = (struct xmit_buf *)wmem;
 	struct xmit_frame *pxmitframe = (struct xmit_frame *)pxmitbuf->priv_data;
 	struct usb_device *pusbd = pdvobj->pusbdev;
+#ifdef CONFIG_SELF_DIAG_INFO
+	u8 bulkout_id = 0;
+#endif
+
+	DECLARE_IO_RECORD_USB_IRQL(record_irqL);
 
 	if (RTW_CANNOT_TX(padapter)) {
 #ifdef DBG_TX
@@ -619,8 +1037,14 @@ u32 usb_write_port(struct intf_hdl *pintfhdl, u32 addr, u32 cnt, u8 *wmem)
 
 	/* translate DMA FIFO addr to pipehandle */
 #ifdef RTW_HALMAC
+#ifdef CONFIG_SELF_DIAG_INFO
+	bulkout_id = pxmitbuf->bulkout_id;
+#endif
 	pipe = ffaddr2pipehdl(pdvobj, pxmitbuf->bulkout_id);
 #else
+#ifdef CONFIG_SELF_DIAG_INFO
+	bulkout_id= addr
+#endif
 	pipe = ffaddr2pipehdl(pdvobj, addr);
 #endif
 
@@ -658,8 +1082,17 @@ u32 usb_write_port(struct intf_hdl *pintfhdl, u32 addr, u32 cnt, u8 *wmem)
 		purb->transfer_flags |= URB_ZERO_PACKET;
 #endif
 
+	dbg_rtw_io_record_usb_lock(&io_record_usb_lock, &record_irqL);
+	dbg_rtw_io_record_get_and_advance(pxmitbuf->record);
+	dbg_rtw_io_record_usb_unlock(&io_record_usb_lock, &record_irqL);
+	dbg_rtw_io_record_fill_stime(pxmitbuf->record);
+
 	status = usb_submit_urb(purb, GFP_ATOMIC);
 	if (!status) {
+#ifdef CONFIG_SELF_DIAG_INFO
+		if (bulkout_id < TX_STATS_MAX_NUM)
+			pdvobj->trx_stats.tx_submit_cnt[bulkout_id]++;
+#endif
 		#ifdef DBG_CONFIG_ERROR_DETECT
 		{
 			HAL_DATA_TYPE	*pHalData = GET_HAL_DATA(padapter);
@@ -667,6 +1100,10 @@ u32 usb_write_port(struct intf_hdl *pintfhdl, u32 addr, u32 cnt, u8 *wmem)
 		}
 		#endif
 	} else {
+#ifdef CONFIG_SELF_DIAG_INFO
+		if (bulkout_id < TX_STATS_MAX_NUM)
+			pdvobj->trx_stats.tx_submit_fail[bulkout_id]++;
+#endif
 		rtw_sctx_done_err(&pxmitbuf->sctx, RTW_SCTX_DONE_WRITE_PORT_ERR);
 		RTW_INFO("usb_write_port, status=%d\n", status);
 
@@ -770,6 +1207,9 @@ void usb_read_port_complete(struct urb *purb, struct pt_regs *regs)
 	_adapter			*padapter = (_adapter *)precvbuf->adapter;
 	struct recv_priv	*precvpriv = &padapter->recvpriv;
 
+	DECLARE_DBG_RTW_IO_RECORD_P(record_r);
+	DECLARE_IO_RECORD_USB_IRQL(record_irqL);
+
 	ATOMIC_DEC(&(precvpriv->rx_pending_cnt));
 
 	if (RTW_CANNOT_RX(padapter)) {
@@ -780,8 +1220,16 @@ void usb_read_port_complete(struct urb *purb, struct pt_regs *regs)
 		return;
 	}
 
-	if (purb->status == 0) {
+	dbg_rtw_io_record_usb_lock(&io_record_usb_lock, &record_irqL);
+	dbg_rtw_io_record_get_and_advance(record_r);
+	dbg_rtw_io_record_usb_unlock(&io_record_usb_lock, &record_irqL);
+	dbg_rtw_io_record_fill_n_usb_trx(record_r, USB_IO_RECORD_READ_PORT, (u32)precvbuf->bulkin_id, purb->actual_length, purb->status);
 
+	if (purb->status == 0) {
+#ifdef CONFIG_SELF_DIAG_INFO
+		if (precvbuf->bulkin_id < RX_STATS_MAX_NUM)
+			padapter->dvobj->trx_stats.rx_complete_cnt[precvbuf->bulkin_id]++;
+#endif
 		if ((purb->actual_length > MAX_RECVBUF_SZ) || (purb->actual_length < RXDESC_SIZE)) {
 			RTW_INFO("%s()-%d: urb->actual_length:%u, MAX_RECVBUF_SZ:%u, RXDESC_SIZE:%u\n"
 				, __FUNCTION__, __LINE__, purb->actual_length, MAX_RECVBUF_SZ, RXDESC_SIZE);
@@ -798,7 +1246,10 @@ void usb_read_port_complete(struct urb *purb, struct pt_regs *regs)
 	} else {
 
 		RTW_INFO("###=> usb_read_port_complete => urb.status(%d)\n", purb->status);
-
+#ifdef CONFIG_SELF_DIAG_INFO
+		if (precvbuf->bulkin_id < RX_STATS_MAX_NUM)
+			padapter->dvobj->trx_stats.rx_complete_fail[precvbuf->bulkin_id]++;
+#endif
 		if (rtw_inc_and_chk_continual_io_error(adapter_to_dvobj(padapter)) == _TRUE)
 			rtw_set_surprise_removed(padapter);
 
@@ -852,6 +1303,9 @@ u32 usb_read_port(struct intf_hdl *pintfhdl, u32 addr, u32 cnt, u8 *rmem)
 	}
 
 	usb_init_recvbuf(adapter, precvbuf);
+#if defined(CONFIG_SELF_DIAG_INFO) || defined(CONFIG_RTW_IO_RECORDS)
+	precvbuf->bulkin_id = addr & 0x1;
+#endif
 
 	if (precvbuf->pbuf) {
 		ATOMIC_INC(&(precvpriv->rx_pending_cnt));
@@ -872,8 +1326,18 @@ u32 usb_read_port(struct intf_hdl *pintfhdl, u32 addr, u32 cnt, u8 *rmem)
 		err = usb_submit_urb(purb, GFP_ATOMIC);
 		if ((err) && (err != (-EPERM))) {
 			RTW_INFO("cannot submit rx in-token(err = 0x%08x),urb_status = %d\n", err, purb->status);
+#ifdef CONFIG_SELF_DIAG_INFO
+			if (precvbuf->bulkin_id < RX_STATS_MAX_NUM)
+				pdvobj->trx_stats.rx_submit_fail[precvbuf->bulkin_id]++;
+#endif
 			ret = _FAIL;
 		}
+#ifdef CONFIG_SELF_DIAG_INFO
+		else {
+			if (precvbuf->bulkin_id < RX_STATS_MAX_NUM)
+				pdvobj->trx_stats.rx_submit_cnt[precvbuf->bulkin_id]++;
+		}
+#endif
 
 	}
 
@@ -935,18 +1399,20 @@ void usb_recv_tasklet(unsigned long priv)
 	cloned_skb_num = skb_queue_len(&precvpriv->rx_cloned_skb_queue);
 	while (cloned_skb_num--) {
 		pskb = skb_dequeue(&precvpriv->rx_cloned_skb_queue);
-		if (skb_cloned(pskb)) {
-			skb_queue_tail(&precvpriv->rx_cloned_skb_queue, pskb);
-			need_sche = _TRUE;
-		} else {
-			skb_reset_tail_pointer(pskb);
-			pskb->len = 0;
-			skb_queue_tail(&precvpriv->free_recv_skb_queue, pskb);
+		if (pskb) {
+			if (skb_cloned(pskb)) {
+				skb_queue_tail(&precvpriv->rx_cloned_skb_queue, pskb);
+				need_sche = _TRUE;
+			} else {
+				skb_reset_tail_pointer(pskb);
+				pskb->len = 0;
+				skb_queue_tail(&precvpriv->free_recv_skb_queue, pskb);
 
-			precvbuf = rtw_dequeue_recvbuf(&precvpriv->recv_buf_pending_queue);
-			if (NULL != precvbuf) {
-				precvbuf->pskb = NULL;
-				rtw_read_port(padapter, precvpriv->ff_hwaddr, 0, (unsigned char *)precvbuf);
+				precvbuf = rtw_dequeue_recvbuf(&precvpriv->recv_buf_pending_queue);
+				if (NULL != precvbuf) {
+					precvbuf->pskb = NULL;
+					rtw_read_port(padapter, precvpriv->ff_hwaddr, 0, (unsigned char *)precvbuf);
+				}
 			}
 		}
 	}
@@ -965,6 +1431,9 @@ void usb_read_port_complete(struct urb *purb, struct pt_regs *regs)
 	_adapter			*padapter = (_adapter *)precvbuf->adapter;
 	struct recv_priv	*precvpriv = &padapter->recvpriv;
 
+	DECLARE_DBG_RTW_IO_RECORD_P(record_r);
+	DECLARE_IO_RECORD_USB_IRQL(record_irqL);
+
 	ATOMIC_DEC(&(precvpriv->rx_pending_cnt));
 
 	if (RTW_CANNOT_RX(padapter)) {
@@ -975,8 +1444,16 @@ void usb_read_port_complete(struct urb *purb, struct pt_regs *regs)
 		goto exit;
 	}
 
-	if (purb->status == 0) {
+	dbg_rtw_io_record_usb_lock(&io_record_usb_lock, &record_irqL);
+	dbg_rtw_io_record_get_and_advance(record_r);
+	dbg_rtw_io_record_usb_unlock(&io_record_usb_lock, &record_irqL);
+	dbg_rtw_io_record_fill_n_usb_trx(record_r, USB_IO_RECORD_READ_PORT, (u32)precvbuf->bulkin_id, purb->actual_length, purb->status);
 
+	if (purb->status == 0) {
+#ifdef CONFIG_SELF_DIAG_INFO
+		if (precvbuf->bulkin_id < RX_STATS_MAX_NUM)
+			padapter->dvobj->trx_stats.rx_complete_cnt[precvbuf->bulkin_id]++;
+#endif
 		if ((purb->actual_length > MAX_RECVBUF_SZ) || (purb->actual_length < RXDESC_SIZE)) {
 			RTW_INFO("%s()-%d: urb->actual_length:%u, MAX_RECVBUF_SZ:%u, RXDESC_SIZE:%u\n"
 				, __FUNCTION__, __LINE__, purb->actual_length, MAX_RECVBUF_SZ, RXDESC_SIZE);
@@ -999,7 +1476,10 @@ void usb_read_port_complete(struct urb *purb, struct pt_regs *regs)
 	} else {
 
 		RTW_INFO("###=> usb_read_port_complete => urb.status(%d)\n", purb->status);
-
+#ifdef CONFIG_SELF_DIAG_INFO
+		if (precvbuf->bulkin_id < RX_STATS_MAX_NUM)
+			padapter->dvobj->trx_stats.rx_complete_fail[precvbuf->bulkin_id]++;
+#endif
 		if (rtw_inc_and_chk_continual_io_error(adapter_to_dvobj(padapter)) == _TRUE)
 			rtw_set_surprise_removed(padapter);
 
@@ -1054,6 +1534,9 @@ u32 usb_read_port(struct intf_hdl *pintfhdl, u32 addr, u32 cnt, u8 *rmem)
 	}
 
 	usb_init_recvbuf(adapter, precvbuf);
+#if defined(CONFIG_SELF_DIAG_INFO) || defined(CONFIG_RTW_IO_RECORDS)
+	precvbuf->bulkin_id = addr & 0x1;
+#endif
 
 	if (precvbuf->pskb == NULL) {
 		SIZE_PTR tmpaddr = 0;
@@ -1102,8 +1585,18 @@ recv_buf_hook:
 	if (err && err != (-EPERM)) {
 		RTW_INFO("cannot submit rx in-token(err = 0x%08x),urb_status = %d\n"
 			, err, purb->status);
+#ifdef CONFIG_SELF_DIAG_INFO
+		if (precvbuf->bulkin_id < RX_STATS_MAX_NUM)
+			pdvobj->trx_stats.rx_submit_fail[precvbuf->bulkin_id]++;
+#endif
 		goto exit;
 	}
+#ifdef CONFIG_SELF_DIAG_INFO
+	else {
+		if (precvbuf->bulkin_id < RX_STATS_MAX_NUM)
+			pdvobj->trx_stats.rx_submit_cnt[precvbuf->bulkin_id]++;
+	}
+#endif
 
 	ATOMIC_INC(&(precvpriv->rx_pending_cnt));
 	ret = _SUCCESS;

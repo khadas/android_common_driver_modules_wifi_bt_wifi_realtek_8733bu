@@ -1,6 +1,6 @@
 /******************************************************************************
  *
- * Copyright(c) 2007 - 2017 Realtek Corporation.
+ * Copyright(c) 2007 - 2021 Realtek Corporation.
  *
  * This program is free software; you can redistribute it and/or modify it
  * under the terms of version 2 of the GNU General Public License as
@@ -20,6 +20,8 @@
 
 #define RT_TAG	'1178'
 
+ATOMIC_T rtw_warn_on_cnt;
+
 #ifdef DBG_MEMORY_LEAK
 #ifdef PLATFORM_LINUX
 atomic_t _malloc_cnt = ATOMIC_INIT(0);
@@ -27,7 +29,151 @@ atomic_t _malloc_size = ATOMIC_INIT(0);
 #endif
 #endif /* DBG_MEMORY_LEAK */
 
-MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
+
+#ifdef DBG_MEM_ERR_FREE
+
+#if (KERNEL_VERSION(3, 7, 0) <= LINUX_VERSION_CODE)
+
+#define DBG_MEM_HASHBITS 10
+
+#define DBG_MEM_TYPE_PHY 0
+#define DBG_MEM_TYPE_VIR 1
+
+/*
+ * DBG_MEM_ERR_FREE is only for the debug purpose.
+ *
+ * There is the limitation that this mechanism only can
+ * support one wifi device, and has problem if there
+ * are two or more wifi devices with one driver on
+ * the same system. It's because dbg_mem_ht is global
+ * variable, and if we move this dbg_mem_ht into struct
+ * dvobj_priv to support more wifi devices, the memory
+ * allocation functions, like rtw_malloc(), need to have
+ * the parameter dvobj to get relative hash table, and
+ * then it is the huge changes for the driver currently.
+ *
+ */
+struct hlist_head dbg_mem_ht[1 << DBG_MEM_HASHBITS];
+
+struct hash_mem {
+	void *mem;
+	int sz;
+	int type;
+	struct hlist_node node;
+};
+
+#endif /* LINUX_VERSION_CODE */
+
+void rtw_dbg_mem_init(void)
+{
+#if (KERNEL_VERSION(3, 7, 0) <= LINUX_VERSION_CODE)
+	hash_init(dbg_mem_ht);
+#endif /* LINUX_VERSION_CODE */
+}
+
+void rtw_dbg_mem_deinit(void)
+{
+#if (KERNEL_VERSION(3, 7, 0) <= LINUX_VERSION_CODE)
+	struct hlist_head *head;
+	struct hlist_node *p;
+	int i;
+
+	for (i = 0; i < HASH_SIZE(dbg_mem_ht); i++) {
+		head = &dbg_mem_ht[i];
+		p = head->first;
+		while (p) {
+			struct hlist_node *prev;
+			struct hash_mem *hm;
+
+			hm = container_of(p, struct hash_mem, node);
+			prev = p;
+			p = p->next;
+
+			RTW_ERR("%s: memory leak - 0x%x\n", __func__, hm->mem);
+			hash_del(prev);
+			kfree(hm);
+		}
+	}
+#endif /* LINUX_VERSION_CODE */
+}
+
+#if (KERNEL_VERSION(3, 7, 0) <= LINUX_VERSION_CODE)
+struct hash_mem *rtw_dbg_mem_find(void *mem)
+{
+	struct hash_mem *hm;
+	struct hlist_head *head;
+	struct hlist_node *p;
+
+	head = &dbg_mem_ht[hash_64((u64)(mem), DBG_MEM_HASHBITS)];
+
+	p = head->first;
+	while (p) {
+		hm = container_of(p, struct hash_mem, node);
+		if (hm->mem == mem)
+			goto out;
+		p = p->next;
+	}
+	hm = NULL;
+out:
+	return hm;
+}
+
+void rtw_dbg_mem_alloc(void *mem, int sz, int type)
+{
+	struct hash_mem *hm;
+
+	hm = rtw_dbg_mem_find(mem);
+	if (!hm) {
+		hm = (struct hash_mem *)kmalloc(sizeof(*hm), GFP_ATOMIC);
+		hm->mem = mem;
+		hm->sz = sz;
+		hm->type = type;
+		hash_add(dbg_mem_ht, &hm->node, (u64)(mem));
+	} else {
+		RTW_ERR("%s mem(%x) is in hash already\n", __func__, mem);
+		rtw_warn_on(1);
+	}
+}
+
+bool rtw_dbg_mem_free(void *mem, int sz, int type)
+{
+	struct hash_mem *hm;
+	bool ret;
+
+	hm = rtw_dbg_mem_find(mem);
+	if (!hm) {
+		RTW_ERR("%s cannot find allocated memory: %x\n",
+			__func__, mem);
+		rtw_warn_on(1);
+		return false;
+	}
+
+	if (hm->sz != sz) {
+		RTW_ERR("%s memory (%x) size mismatch free(%d) != alloc(%d)\n",
+			__func__, mem, sz, hm->sz);
+		rtw_warn_on(1);
+		ret = false;
+		goto out;
+	}
+
+	if (hm->type != type) {
+		RTW_ERR("%s memory (%x) type mismatch free(%d) != alloc(%d)\n",
+			__func__, mem, type, hm->type);
+		rtw_warn_on(1);
+		ret = false;
+		goto out;
+	}
+	ret = true;
+
+out:
+	hash_del(&hm->node);
+	kfree(hm);
+
+	return ret;
+}
+
+#endif /* LINUX_VERSION_CODE */
+#endif /* DBG_MEM_ERR_FREE */
 
 #if defined(PLATFORM_LINUX)
 /*
@@ -88,6 +234,11 @@ inline void *_rtw_vmalloc(u32 sz)
 	NdisAllocateMemoryWithTag(&pbuf, sz, RT_TAG);
 #endif
 
+#ifdef DBG_MEM_ERR_FREE
+	if (pbuf)
+		rtw_dbg_mem_alloc(pbuf, sz, DBG_MEM_TYPE_VIR);
+#endif /* DBG_MEM_ERR_FREE */
+
 #ifdef DBG_MEMORY_LEAK
 #ifdef PLATFORM_LINUX
 	if (pbuf != NULL) {
@@ -122,6 +273,11 @@ inline void *_rtw_zvmalloc(u32 sz)
 
 inline void _rtw_vmfree(void *pbuf, u32 sz)
 {
+#ifdef DBG_MEM_ERR_FREE
+	if (!rtw_dbg_mem_free(pbuf, sz, DBG_MEM_TYPE_VIR))
+		return;
+#endif /* DBG_MEM_ERR_FREE */
+
 #ifdef PLATFORM_LINUX
 	vfree(pbuf);
 #endif
@@ -162,6 +318,11 @@ void *_rtw_malloc(u32 sz)
 
 #endif
 
+#ifdef DBG_MEM_ERR_FREE
+	if (pbuf)
+		rtw_dbg_mem_alloc(pbuf, sz, DBG_MEM_TYPE_PHY);
+#endif /* DBG_MEM_ERR_FREE */
+
 #ifdef DBG_MEMORY_LEAK
 #ifdef PLATFORM_LINUX
 	if (pbuf != NULL) {
@@ -192,7 +353,6 @@ void *_rtw_zmalloc(u32 sz)
 #ifdef PLATFORM_WINDOWS
 		NdisFillMemory(pbuf, sz, 0);
 #endif
-
 	}
 
 	return pbuf;
@@ -201,6 +361,11 @@ void *_rtw_zmalloc(u32 sz)
 
 void _rtw_mfree(void *pbuf, u32 sz)
 {
+
+#ifdef DBG_MEM_ERR_FREE
+	if (!rtw_dbg_mem_free(pbuf, sz, DBG_MEM_TYPE_PHY))
+		return;
+#endif /* DBG_MEM_ERR_FREE */
 
 #ifdef PLATFORM_LINUX
 #ifdef RTK_DMP_PLATFORM
@@ -275,6 +440,38 @@ struct sk_buff *skb_clone(const struct sk_buff *skb)
 }
 
 #endif /* PLATFORM_FREEBSD */
+
+#ifdef CONFIG_PCIE_DMA_COHERENT
+struct sk_buff *dev_alloc_skb_coherent(struct pci_dev *pdev, unsigned int size)
+{
+	struct sk_buff *skb = NULL;
+	unsigned char *data = NULL;
+
+	/* skb = _rtw_zmalloc(sizeof(struct sk_buff)); */ /* for skb->len, etc. */
+
+	skb = _rtw_malloc(sizeof(struct sk_buff));
+	if (!skb)
+		goto out;
+
+	data = dma_alloc_coherent(&pdev->dev, size, (dma_addr_t *)&skb->cb, GFP_KERNEL);
+
+	if (!data)
+		goto nodata;
+
+	skb->head = data;
+	skb->data = data;
+	skb_reset_tail_pointer(skb);
+	skb->end = skb->tail + size;
+	skb->len = 0;
+out:
+	return skb;
+nodata:
+	_rtw_mfree(skb, sizeof(struct sk_buff));
+	skb = NULL;
+	goto out;
+
+}
+#endif
 
 inline struct sk_buff *_rtw_skb_alloc(u32 sz)
 {
@@ -1310,7 +1507,11 @@ u32 _rtw_down_sema(_sema *sema)
 inline void thread_exit(_completion *comp)
 {
 #ifdef PLATFORM_LINUX
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 17, 0))
 	complete_and_exit(comp, 0);
+#else
+	kthread_complete_and_exit(comp, 0);
+#endif
 #endif
 
 #ifdef PLATFORM_FREEBSD
@@ -1629,229 +1830,13 @@ inline bool _rtw_time_after(systime a, systime b)
 #endif
 }
 
-sysptime rtw_sptime_get(void)
+inline bool _rtw_time_after_eq(systime a, systime b)
 {
-	/* CLOCK_MONOTONIC */
 #ifdef PLATFORM_LINUX
-	#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 17, 0))
-	struct timespec64 cur;
-
-	ktime_get_ts64(&cur);
-	return timespec64_to_ktime(cur);
-	#else
-	struct timespec cur;
-
-	ktime_get_ts(&cur);
-	return timespec_to_ktime(cur);
-	#endif
+	return time_after_eq(a, b);
 #else
 	#error "TBD\n"
 #endif
-}
-
-sysptime rtw_sptime_set(s64 secs, const u32 nsecs)
-{
-#ifdef PLATFORM_LINUX
-	return ktime_set(secs, nsecs);
-#else
-	#error "TBD\n"
-#endif
-}
-
-sysptime rtw_sptime_zero(void)
-{
-#ifdef PLATFORM_LINUX
-	return ktime_set(0, 0);
-#else
-	#error "TBD\n"
-#endif
-}
-
-/*
- *   cmp1  < cmp2: return <0
- *   cmp1 == cmp2: return 0
- *   cmp1  > cmp2: return >0
- */
-int rtw_sptime_cmp(const sysptime cmp1, const sysptime cmp2)
-{
-#ifdef PLATFORM_LINUX
-	#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 8, 0))
-	return ktime_compare(cmp1, cmp2);
-	#else
-	if (cmp1.tv64 < cmp2.tv64)
-		return -1;
-	if (cmp1.tv64 > cmp2.tv64)
-		return 1;
-	return 0;
-	#endif
-#else
-	#error "TBD\n"
-#endif
-}
-
-bool rtw_sptime_eql(const sysptime cmp1, const sysptime cmp2)
-{
-#ifdef PLATFORM_LINUX
-	return rtw_sptime_cmp(cmp1, cmp2) == 0;
-#else
-	#error "TBD\n"
-#endif
-}
-
-bool rtw_sptime_is_zero(const sysptime sptime)
-{
-#ifdef PLATFORM_LINUX
-	return rtw_sptime_cmp(sptime, rtw_sptime_zero()) == 0;
-#else
-	#error "TBD\n"
-#endif
-}
-
-/*
- * sub = lhs - rhs, in normalized form
- */
-sysptime rtw_sptime_sub(const sysptime lhs, const sysptime rhs)
-{
-#ifdef PLATFORM_LINUX
-	return ktime_sub(lhs, rhs);
-#else
-	#error "TBD\n"
-#endif
-}
-
-/*
- * add = lhs + rhs, in normalized form
- */
-sysptime rtw_sptime_add(const sysptime lhs, const sysptime rhs)
-{
-#ifdef PLATFORM_LINUX
-	return ktime_add(lhs, rhs);
-#else
-	#error "TBD\n"
-#endif
-}
-
-s64 rtw_sptime_to_ms(const sysptime sptime)
-{
-#ifdef PLATFORM_LINUX
-	#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 35))
-	return ktime_to_ms(sptime);
-	#else
-	struct timeval tv = ktime_to_timeval(sptime);
-
-	return (s64) tv.tv_sec * MSEC_PER_SEC + tv.tv_usec / USEC_PER_MSEC;
-	#endif
-#else
-	#error "TBD\n"
-#endif
-}
-
-sysptime rtw_ms_to_sptime(u64 ms)
-{
-#ifdef PLATFORM_LINUX
-	return ns_to_ktime(ms * NSEC_PER_MSEC);
-#else
-	#error "TBD\n"
-#endif
-}
-
-s64 rtw_sptime_to_us(const sysptime sptime)
-{
-#ifdef PLATFORM_LINUX
-	#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 22))
-	return ktime_to_us(sptime);
-	#else
-	struct timeval tv = ktime_to_timeval(sptime);
-
-	return (s64) tv.tv_sec * USEC_PER_SEC + tv.tv_usec;
-	#endif
-#else
-	#error "TBD\n"
-#endif
-}
-
-sysptime rtw_us_to_sptime(u64 us)
-{
-#ifdef PLATFORM_LINUX
-	return ns_to_ktime(us * NSEC_PER_USEC);
-#else
-	#error "TBD\n"
-#endif
-}
-
-s64 rtw_sptime_to_ns(const sysptime sptime)
-{
-#ifdef PLATFORM_LINUX
-	return ktime_to_ns(sptime);
-#else
-	#error "TBD\n"
-#endif
-}
-
-sysptime rtw_ns_to_sptime(u64 ns)
-{
-#ifdef PLATFORM_LINUX
-	return ns_to_ktime(ns);
-#else
-	#error "TBD\n"
-#endif
-}
-
-s64 rtw_sptime_diff_ms(const sysptime start, const sysptime end)
-{
-	sysptime diff;
-
-	diff = rtw_sptime_sub(end, start);
-
-	return rtw_sptime_to_ms(diff);
-}
-
-s64 rtw_sptime_pass_ms(const sysptime start)
-{
-	sysptime cur, diff;
-
-	cur = rtw_sptime_get();
-	diff = rtw_sptime_sub(cur, start);
-
-	return rtw_sptime_to_ms(diff);
-}
-
-s64 rtw_sptime_diff_us(const sysptime start, const sysptime end)
-{
-	sysptime diff;
-
-	diff = rtw_sptime_sub(end, start);
-
-	return rtw_sptime_to_us(diff);
-}
-
-s64 rtw_sptime_pass_us(const sysptime start)
-{
-	sysptime cur, diff;
-
-	cur = rtw_sptime_get();
-	diff = rtw_sptime_sub(cur, start);
-
-	return rtw_sptime_to_us(diff);
-}
-
-s64 rtw_sptime_diff_ns(const sysptime start, const sysptime end)
-{
-	sysptime diff;
-
-	diff = rtw_sptime_sub(end, start);
-
-	return rtw_sptime_to_ns(diff);
-}
-
-s64 rtw_sptime_pass_ns(const sysptime start)
-{
-	sysptime cur, diff;
-
-	cur = rtw_sptime_get();
-	diff = rtw_sptime_sub(cur, start);
-
-	return rtw_sptime_to_ns(diff);
 }
 
 void rtw_sleep_schedulable(int ms)
@@ -2378,6 +2363,33 @@ inline bool ATOMIC_INC_UNLESS(ATOMIC_T *v, int u)
 }
 
 #ifdef PLATFORM_LINUX
+
+#if defined(CONFIG_RTW_ANDROID_GKI) && !defined(CONFIG_LOAD_FILE_BY_REQ_FW_API)
+#define CONFIG_LOAD_FILE_BY_REQ_FW_API
+#endif
+
+#ifdef CONFIG_LOAD_FILE_BY_REQ_FW_API
+#include <linux/firmware.h>
+
+static const char *get_file_name_from_path(const char *path)
+{
+	char *ret;
+	size_t path_len;
+
+	if (!path)
+		return NULL;
+
+	path_len = strlen(path);
+	if (path_len == 0)
+		return NULL;
+
+	ret = strrchr(path, '/');
+	if (ret && ret - path < path_len)
+		return ret + 1;
+	return NULL;
+}
+#endif /* CONFIG_LOAD_FILE_BY_REQ_FW_API */
+
 #if !defined(CONFIG_RTW_ANDROID_GKI)
 /*
 * Open a file with the specific @param path, @param flag, @param mode
@@ -2489,53 +2501,6 @@ static int isDirReadable(const char *pathname, u32 *sz)
 }
 
 /*
-* Test if the specifi @param path is a file and readable
-* If readable, @param sz is got
-* @param path the path of the file to test
-* @return Linux specific error code
-*/
-static int isFileReadable(const char *path, u32 *sz)
-{
-	struct file *fp;
-	int ret = 0;
-	#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0))
-	mm_segment_t oldfs;
-	#endif
-	char buf;
-
-	fp = filp_open(path, O_RDONLY, 0);
-	if (IS_ERR(fp))
-		ret = PTR_ERR(fp);
-	else {
-		#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0))
-		oldfs = get_fs();
-		#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0))
-		set_fs(KERNEL_DS);
-		#else
-		set_fs(get_ds());
-		#endif
-		#endif
-
-		if (1 != readFile(fp, &buf, 1))
-			ret = PTR_ERR(fp);
-
-		if (ret == 0 && sz) {
-			#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 19, 0))
-			*sz = i_size_read(fp->f_path.dentry->d_inode);
-			#else
-			*sz = i_size_read(fp->f_dentry->d_inode);
-			#endif
-		}
-
-		#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0))
-		set_fs(oldfs);
-		#endif
-		filp_close(fp, NULL);
-	}
-	return ret;
-}
-
-/*
 * Open the file with @param path and wirte @param sz byte of data starting from @param buf into the file
 * @param path the path of the file to open and write
 * @param buf the starting address of the data to write into file
@@ -2582,6 +2547,86 @@ static int storeToFile(const char *path, u8 *buf, u32 sz)
 	return ret;
 }
 #endif /* !defined(CONFIG_RTW_ANDROID_GKI)*/
+
+/*
+* Test if the specifi @param path is a file and readable
+* If readable, @param sz is got
+* @param path the path of the file to test
+* @return Linux specific error code
+*/
+static int isFileReadable(const char *path, u32 *sz)
+{
+#if defined(CONFIG_LOAD_FILE_BY_REQ_FW_API)
+	int ret = -EINVAL;
+	const struct firmware *fw = NULL;
+	const char *name;
+
+	if (path == NULL) {
+		RTW_ERR("%s() NULL pointer\n", __func__);
+		goto exit;
+	}
+
+	name = get_file_name_from_path(path);
+	if (name == NULL) {
+		RTW_ERR("%s() parsing file name fail\n", __func__);
+		goto exit;
+	}
+
+	/* request_firmware() will find file in /vendor/firmware but not in path */
+	ret = request_firmware(&fw, name, NULL);
+	if (ret != 0) {
+		RTW_ERR("%s() request_firmware file : %s, error : %d\n", __func__, name, ret);
+		goto exit;
+	}
+
+	if (sz)
+		*sz = (u32)fw->size;
+
+exit:
+	if (fw)
+		release_firmware(fw);
+
+	return ret;
+#else /* !defined(CONFIG_LOAD_FILE_BY_REQ_FW_API) */
+	struct file *fp;
+	int ret = 0;
+	#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0))
+	mm_segment_t oldfs;
+	#endif
+	char buf;
+
+	fp = filp_open(path, O_RDONLY, 0);
+	if (IS_ERR(fp))
+		ret = PTR_ERR(fp);
+	else {
+		#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0))
+		oldfs = get_fs();
+		#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0))
+		set_fs(KERNEL_DS);
+		#else
+		set_fs(get_ds());
+		#endif
+		#endif
+
+		if (1 != readFile(fp, &buf, 1))
+			ret = PTR_ERR(fp);
+
+		if (ret == 0 && sz) {
+			#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 19, 0))
+			*sz = i_size_read(fp->f_path.dentry->d_inode);
+			#else
+			*sz = i_size_read(fp->f_dentry->d_inode);
+			#endif
+		}
+
+		#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0))
+		set_fs(oldfs);
+		#endif
+		filp_close(fp, NULL);
+	}
+	return ret;
+#endif /* defined(CONFIG_LOAD_FILE_BY_REQ_FW_API) */
+}
 #endif /* PLATFORM_LINUX */
 
 #if !defined(CONFIG_RTW_ANDROID_GKI)
@@ -2613,33 +2658,17 @@ int rtw_is_dir_readable(const char *path)
 */
 static int retriveFromFile(const char *path, u8 *buf, u32 sz)
 {
-#if defined(CONFIG_RTW_ANDROID_GKI)
+#if defined(CONFIG_LOAD_FILE_BY_REQ_FW_API)
 	int ret = -EINVAL;
 	const struct firmware *fw = NULL;
-	char* const delim = "/";
-	char *name, *token, *cur, *path_tmp = NULL;
-
+	const char *name;
 
 	if (path == NULL || buf == NULL) {
 		RTW_ERR("%s() NULL pointer\n", __func__);
 		goto err;
 	}
 
-	path_tmp = kstrdup(path, GFP_KERNEL);
-	if (path_tmp == NULL) {
-		RTW_ERR("%s() cannot copy path for parsing file name\n", __func__);
-		goto err;
-	}
-
-	/* parsing file name from path */
-	cur = path_tmp;
-	token = strsep(&cur, delim);
-	while (token != NULL) {
-		token = strsep(&cur, delim);
-		if(token)
-			name = token;
-	}
-
+	name = get_file_name_from_path(path);
 	if (name == NULL) {
 		RTW_ERR("%s() parsing file name fail\n", __func__);
 		goto err;
@@ -2669,12 +2698,10 @@ static int retriveFromFile(const char *path, u8 *buf, u32 sz)
 err:
 	RTW_ERR("%s() Fail. retrieve file : %s, error : %d\n", __func__, path, ret);
 exit:
-	if (path_tmp)
-		kfree(path_tmp);
 	if (fw)
 		release_firmware(fw);
 	return ret;
-#else /* !defined(CONFIG_RTW_ANDROID_GKI) */
+#else /* !defined(CONFIG_LOAD_FILE_BY_REQ_FW_API) */
 	int ret = -1;
 	#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0))
 	mm_segment_t oldfs;
@@ -2711,7 +2738,7 @@ exit:
 		ret =  -EINVAL;
 	}
 	return ret;
-#endif /* defined(CONFIG_RTW_ANDROID_GKI) */
+#endif /* defined(CONFIG_LOAD_FILE_BY_REQ_FW_API) */
 }
 
 /*
@@ -2722,15 +2749,10 @@ exit:
 int rtw_is_file_readable(const char *path)
 {
 #ifdef PLATFORM_LINUX
-#if !defined(CONFIG_RTW_ANDROID_GKI)
 	if (isFileReadable(path, NULL) == 0)
 		return _TRUE;
 	else
 		return _FALSE;
-#else
-	RTW_INFO("%s() Android GKI prohibbit kernel_read, return _TRUE\n", __func__);
-	return  _TRUE;
-#endif /* !defined(CONFIG_RTW_ANDROID_GKI) */
 #else
 	/* Todo... */
 	return _FALSE;
@@ -2746,16 +2768,10 @@ int rtw_is_file_readable(const char *path)
 int rtw_is_file_readable_with_size(const char *path, u32 *sz)
 {
 #ifdef PLATFORM_LINUX
-#if !defined(CONFIG_RTW_ANDROID_GKI)
 	if (isFileReadable(path, sz) == 0)
 		return _TRUE;
 	else
 		return _FALSE;
-#else
-	RTW_INFO("%s() Android GKI prohibbit kernel_read, return _TRUE\n", __func__);
-	*sz = 0;
-	return  _TRUE;
-#endif /* !defined(CONFIG_RTW_ANDROID_GKI) */
 #else
 	/* Todo... */
 	return _FALSE;
@@ -2826,7 +2842,7 @@ struct net_device *rtw_alloc_etherdev_with_old_priv(int sizeof_priv, void *old_p
 	struct rtw_netdev_priv_indicator *pnpi;
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 35))
-	pnetdev = alloc_etherdev_mq(sizeof(struct rtw_netdev_priv_indicator), 4);
+	pnetdev = alloc_etherdev_mq(sizeof(struct rtw_netdev_priv_indicator), 5);
 #else
 	pnetdev = alloc_etherdev(sizeof(struct rtw_netdev_priv_indicator));
 #endif
@@ -2847,7 +2863,7 @@ struct net_device *rtw_alloc_etherdev(int sizeof_priv)
 	struct rtw_netdev_priv_indicator *pnpi;
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 35))
-	pnetdev = alloc_etherdev_mq(sizeof(struct rtw_netdev_priv_indicator), 4);
+	pnetdev = alloc_etherdev_mq(sizeof(struct rtw_netdev_priv_indicator), 5);
 #else
 	pnetdev = alloc_etherdev(sizeof(struct rtw_netdev_priv_indicator));
 #endif
@@ -2958,40 +2974,12 @@ void module_init_exit_wrapper(void *arg)
 
 #endif /* PLATFORM_FREEBSD */
 
-#ifdef CONFIG_PLATFORM_SPRD
-	#ifdef do_div
-		#undef do_div
-	#endif
-	#include <asm-generic/div64.h>
-#endif
-
-u64 rtw_modular64(u64 x, u64 y)
-{
-#ifdef PLATFORM_LINUX
-	return do_div(x, y);
-#elif defined(PLATFORM_WINDOWS)
-	return x % y;
-#elif defined(PLATFORM_FREEBSD)
-	return x % y;
-#endif
-}
-
-u64 rtw_division64(u64 x, u64 y)
-{
-#ifdef PLATFORM_LINUX
-	do_div(x, y);
-	return x;
-#elif defined(PLATFORM_WINDOWS)
-	return x / y;
-#elif defined(PLATFORM_FREEBSD)
-	return x / y;
-#endif
-}
-
 inline u32 rtw_random32(void)
 {
 #ifdef PLATFORM_LINUX
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 8, 0))
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
+	return get_random_u32();
+#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 8, 0))
 	return prandom_u32();
 #elif (LINUX_VERSION_CODE <= KERNEL_VERSION(2, 6, 18))
 	u32 random_int;
@@ -3009,22 +2997,15 @@ inline u32 rtw_random32(void)
 
 void rtw_buf_free(u8 **buf, u32 *buf_len)
 {
-	u32 ori_len;
-
-	if (!buf || !buf_len)
+	if (!buf || !(*buf) || !buf_len)
 		return;
 
-	ori_len = *buf_len;
-
-	if (*buf) {
-		u32 tmp_buf_len = *buf_len;
-		*buf_len = 0;
-		rtw_mfree(*buf, tmp_buf_len);
-		*buf = NULL;
-	}
+	rtw_mfree(*buf, *buf_len);
+	*buf = NULL;
+	*buf_len = 0;
 }
 
-void rtw_buf_update(u8 **buf, u32 *buf_len, u8 *src, u32 src_len)
+void rtw_buf_update(u8 **buf, u32 *buf_len, const u8 *src, u32 src_len)
 {
 	u32 ori_len = 0, dup_len = 0;
 	u8 *ori = NULL;
@@ -3452,6 +3433,20 @@ inline BOOLEAN is_space(char c)
 }
 
 /**
+* is_decimal -
+*
+* Return	TRUE if chTmp is represent for decimal digit
+*		FALSE otherwise.
+*/
+inline BOOLEAN is_decimal(char chTmp)
+{
+	if ((chTmp >= '0' && chTmp <= '9'))
+		return _TRUE;
+	else
+		return _FALSE;
+}
+
+/**
 * IsHexDigit -
 *
 * Return	TRUE if chTmp is represent for hex digit
@@ -3554,5 +3549,48 @@ int hwaddr_aton_i(const char *txt, u8 *addr)
 	}
 
 	return 0;
+}
+
+void ustrs_add(char **ustrs, int *ustrs_len, const char *str)
+{
+	char *tmp_ustrs;
+	int tmp_ustrs_len;
+
+	if (!str || !strlen(str))
+		return;
+
+	tmp_ustrs = *ustrs;
+	tmp_ustrs_len = *ustrs_len;
+	if (tmp_ustrs) {
+		const char *pos;
+
+		/* search for same string */
+		for (pos = tmp_ustrs; pos < tmp_ustrs + tmp_ustrs_len; pos += strlen(pos) + 1) {
+			if (strcmp(pos, str) == 0)
+				return;
+		}
+
+		/* no match, realloc and add */
+		tmp_ustrs = rtw_malloc(tmp_ustrs_len + strlen(str) + 1);
+		if (!tmp_ustrs) {
+			rtw_warn_on(1);
+			return;
+		}
+		_rtw_memcpy((void *)tmp_ustrs, *ustrs, tmp_ustrs_len);
+		_rtw_memcpy((void *)(tmp_ustrs + tmp_ustrs_len), str, strlen(str) + 1);
+		rtw_mfree((void *)*ustrs, tmp_ustrs_len);
+		*ustrs = tmp_ustrs;
+		*ustrs_len += strlen(str) + 1;
+
+	} else {
+		tmp_ustrs = rtw_malloc(strlen(str) + 1);
+		if (!tmp_ustrs) {
+			rtw_warn_on(1);
+			return;
+		}
+		_rtw_memcpy((void *)tmp_ustrs, str, strlen(str) + 1);
+		*ustrs = tmp_ustrs;
+		*ustrs_len = strlen(str) + 1;
+	}
 }
 

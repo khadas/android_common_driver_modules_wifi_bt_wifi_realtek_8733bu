@@ -1,0 +1,81 @@
+diff --git a/rtl8733BU/Makefile b/rtl8733BU/Makefile
+index 9c14052..922722b 100755
+--- a/rtl8733BU/Makefile
++++ b/rtl8733BU/Makefile
+@@ -73,9 +73,9 @@ CONFIG_AP_MODE = y
+ CONFIG_ECSA = y
+ CONFIG_P2P = y
+ CONFIG_MP_INCLUDED = y
+-CONFIG_POWER_SAVING = y
+-CONFIG_IPS_MODE = 0
+-CONFIG_LPS_MODE = 0
++CONFIG_POWER_SAVING = n
++CONFIG_IPS_MODE = default
++CONFIG_LPS_MODE = default
+ CONFIG_USB_AUTOSUSPEND = n
+ CONFIG_HW_PWRP_DETECTION = n
+ CONFIG_BT_COEXIST = y
+@@ -131,7 +131,7 @@ CONFIG_IP_R_MONITOR = n #arp VOQ and high rate
+ CONFIG_SRESET = y
+ # user priority mapping rule : tos, dscp
+ CONFIG_RTW_UP_MAPPING_RULE = tos
+-CONFIG_RTW_MBO = y
++CONFIG_RTW_MBO = n
+ CONFIG_WAKE_ON_BT = n
+ CONFIG_HIGH_PRIORITY_CMD_THREAD = n
+ CONFIG_RTW_DISABLE_HW_PDN = n
+@@ -140,22 +140,22 @@ CONFIG_BCN_CNT_CONFIRM_HDL = y
+ CONFIG_RTW_DEBUG = y
+ # default log level is _DRV_INFO_ = 4,
+ # please refer to "How_to_set_driver_debug_log_level.doc" to set the available level.
+-CONFIG_RTW_LOG_LEVEL = 4
++CONFIG_RTW_LOG_LEVEL = 3
+ 
+ # enable /proc/net/rtlxxxx/ debug interfaces
+ CONFIG_PROC_DEBUG = y
+ CONFIG_SELF_DIAG_INFO = n
+ ######################## Wake On Lan ##########################
+-CONFIG_WOWLAN = n
++CONFIG_WOWLAN = y
+ #bit2: deauth, bit1: unicast, bit0: magic pkt.
+-CONFIG_WAKEUP_TYPE = 0x7
+-CONFIG_GOOGLE_CAST_WAKEUP = n
++CONFIG_WAKEUP_TYPE = 0x1
++CONFIG_GOOGLE_CAST_WAKEUP = y
+ CONFIG_WOW_IPS_MODE = default
+ CONFIG_WOW_LPS_MODE = default
+ #bit0: disBBRF off, #bit1: Wireless remote controller (WRC)
+ CONFIG_SUSPEND_TYPE = 0
+ CONFIG_WOW_STA_MIX = n
+-CONFIG_GPIO_WAKEUP = n
++CONFIG_GPIO_WAKEUP = y
+ # Please contact with RTK support team first. After getting the agreement from RTK support team, 
+ # you are just able to modify the CONFIG_WAKEUP_GPIO_IDX with customized requirement.
+ CONFIG_WAKEUP_GPIO_IDX = default
+@@ -195,7 +195,7 @@ CONFIG_SECURE_DMA_MEM_SIZE = 3686400
+ 
+ ########################## Android ###########################
+ # CONFIG_RTW_ANDROID - 0: no Android, 4/5/6/7/8/9/10/11 : Android version
+-CONFIG_RTW_ANDROID = 0
++CONFIG_RTW_ANDROID = 16
+ 
+ ifeq ($(shell test $(CONFIG_RTW_ANDROID) -gt 0; echo $$?), 0)
+ EXTRA_CFLAGS += -DCONFIG_RTW_ANDROID=$(CONFIG_RTW_ANDROID)
+@@ -237,7 +237,7 @@ endif
+ endif
+ 
+ ###################### Platform Related #######################
+-CONFIG_PLATFORM_I386_PC = y
++CONFIG_PLATFORM_I386_PC = n
+ CONFIG_PLATFORM_ANDROID_X86 = n
+ CONFIG_PLATFORM_ANDROID_INTEL_X86 = n
+ CONFIG_PLATFORM_JB_X86 = n
+@@ -297,7 +297,7 @@ CONFIG_PLATFORM_HISILICON_HI3798 = n
+ CONFIG_PLATFORM_NV_TK1 = n
+ CONFIG_PLATFORM_NV_TK1_UBUNTU = n
+ CONFIG_PLATFORM_RTL8197D = n
+-CONFIG_PLATFORM_AML_S905 = n
++CONFIG_PLATFORM_AML_S905 = y
+ CONFIG_PLATFORM_ZTE_ZX296716 = n
+ CONFIG_PLATFORM_MTK9612 = n
+ ########### CUSTOMER ################################

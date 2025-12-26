@@ -46,9 +46,12 @@
 		#define DEFAULT_PATTERN_NUM 4
 	#else
 		/* TCP/ICMP */
-		#define DEFAULT_PATTERN_NUM 3
+		#define DEFAULT_PATTERN_NUM 2
 	#endif
 
+#ifdef CONFIG_GOOGLE_CAST_WAKEUP
+	#define GOOGLE_CAST_PATTERN_NUM 3
+#endif
 #ifdef CONFIG_WOW_PATTERN_HW_CAM	/* Frame Mask Cam number for pattern match */
 #define MAX_WKFM_CAM_NUM	12
 #else
@@ -58,7 +61,7 @@
 #define MAX_WKFM_SIZE	16 /* (16 bytes for WKFM bit mask, 16*8 = 128 bits) */
 #define MAX_WKFM_PATTERN_SIZE	128
 #define MAX_IN_PATTERN_SIZE		512
-
+#define MAX_PATTERN_NAME_LEN	16
 /*
  * MAX_WKFM_PATTERN_STR_LEN : the max. length of wow pattern string
  *	e.g. echo 00:01:02:...:7f > /proc/net/rtl88x2bu/wlan0/wow_pattern_info
@@ -79,12 +82,57 @@ enum pattern_type {
 	PATTERN_INVALID,
 };
 
+#define RTL_DEFAULT_PATTERN_PREFIX "rtldflt"
+#ifdef CONFIG_GOOGLE_CAST_WAKEUP
+#define RTL_GOOGLE_CAST_PATTERN_PREFIX "rtlgcast"
+#endif
 typedef struct rtl_priv_pattern {
 	int len;
 	char content[MAX_WKFM_PATTERN_SIZE];
 	char mask[MAX_WKFM_SIZE];
+	char name[MAX_PATTERN_NAME_LEN];
 } rtl_priv_pattern_t;
 
+#ifdef CONFIG_MDNS_OFFLOAD
+#define MAX_MDNS_RESP_NUM 8
+#define MAX_MDNS_RESP_LEN 512
+#define MAX_MDNS_MATCH_CRITERIA_NUM 8
+#define MAX_MDNS_PASSTHRU_NAME_NUM 8
+#define MAX_MDNS_DOMAIN_NAME_LEN 255
+#define PASSTHRU_FORWARD_ALL 0
+#define PASSTHRU_DROP_ALL 1
+#define PASSTHRU_LIST 2
+
+struct rtw_mdns_match_criteria {
+	u16 name_offset;
+	u16 type;
+	u8 name_len;
+};
+
+struct rtw_mdns_resp_entry {
+	u16 content_len;
+	u8 match_ct_num;
+	u8 content[MAX_MDNS_RESP_LEN];
+	struct rtw_mdns_match_criteria match_ct[MAX_MDNS_MATCH_CRITERIA_NUM];
+};
+
+struct rtw_mdns_passthru_name {
+	u8 name[MAX_MDNS_DOMAIN_NAME_LEN];
+	u8 name_len;
+};
+
+struct rtw_mdns_passthru_list {
+	u8 passthru_behavior;
+	u8 passthru_name_num;
+	struct rtw_mdns_passthru_name passthru_name[MAX_MDNS_PASSTHRU_NAME_NUM];
+};
+
+struct rtw_mdns_ofld_info {
+	u8 offload_state;
+	struct rtw_mdns_resp_entry resp_entry[MAX_MDNS_RESP_NUM];
+	struct rtw_mdns_passthru_list passthru_list;
+};
+#endif
 #endif /* CONFIG_WOWLAN */
 
 enum Power_Mgnt {
@@ -215,8 +263,9 @@ enum _PS_BBRegBackup_ {
 
 enum { /* for ips_mode */
 	IPS_NONE = 0,
-	IPS_NORMAL,
-	IPS_LEVEL_2,
+	IPS_NORMAL = 1,
+	IPS_FWIPS = 2,
+	IPS_FWIPS_LCLK = 3,
 	IPS_NUM
 };
 
@@ -282,7 +331,7 @@ typedef struct pno_nlo_info {
 
 typedef struct pno_ssid {
 	u32		SSID_len;
-	u8		SSID[32];
+	u8		SSID[WLAN_SSID_MAXLEN];
 } pno_ssid_t;
 
 typedef struct pno_ssid_list {
@@ -296,6 +345,7 @@ typedef struct pno_scan_channel_info {
 	u8	active;				/* set 1 means active scan, or pasivite scan. */
 } pno_scan_channel_info_t;
 
+#ifndef RTW_HALMAC
 typedef struct pno_scan_info {
 	u8	enableRFE;			/* Enable RFE */
 	u8	period_scan_time;		/* exclusive with fast_scan_period and slow_scan_period */
@@ -308,6 +358,7 @@ typedef struct pno_scan_info {
 	u64	rfe_type;			/* rfe_type && 0x00000000000000ff */
 	pno_scan_channel_info_t ssid_channel_info[MAX_SCAN_LIST_COUNT];
 } pno_scan_info_t;
+#endif
 #endif /* CONFIG_PNO_SUPPORT */
 
 #ifdef CONFIG_LPS_POFF
@@ -337,9 +388,14 @@ struct aoac_report {
 	u8 version_info;
 	u8 rekey_ok:1;
 	u8 dummy:7;
-	u8 reserved[3];
+	u8 csa_ch_num;
+	u8 csa_ch_width;
+	u8 csa_ch_offset;
 	u8 rxptk_iv[8];
 	u8 rxgtk_iv[4][8];
+	u8 igtk_keyid[2];
+	u8 igtk_pkt_num[6];
+	u8 igtk[2][32];
 };
 
 #ifdef CONFIG_WAR_OFFLOAD
@@ -491,6 +547,7 @@ struct pwrctrl_priv {
 	u8		bSupportRemoteWakeup;
 	u8		wowlan_wake_reason;
 	u8		wowlan_last_wake_reason;
+	u8		wowlan_is_disconnect_reason;
 	u8		wowlan_ap_mode;
 	u8		wowlan_mode;
 	u8		wowlan_p2p_mode;
@@ -501,6 +558,7 @@ struct pwrctrl_priv {
 	u8		is_high_active;
 	u8		wowlan_gpio_index;
 	u8		wowlan_gpio_output_state;
+	u8		wakeup_gpio_dft_lvl_policy;
 #endif /* CONFIG_GPIO_WAKEUP */
 	u8		hst2dev_high_active;
 #ifdef CONFIG_WOWLAN
@@ -518,7 +576,9 @@ struct pwrctrl_priv {
 #ifdef CONFIG_PNO_SUPPORT
 	u8		pno_inited;
 	pno_nlo_info_t	*pnlo_info;
+	#ifndef RTW_HALMAC
 	pno_scan_info_t	*pscan_info;
+	#endif
 	pno_ssid_list_t	*pno_ssid_list;
 #endif /* CONFIG_PNO_SUPPORT */
 #ifdef CONFIG_WOW_PATTERN_HW_CAM
@@ -526,6 +586,7 @@ struct pwrctrl_priv {
 #endif
 	u8		wowlan_aoac_rpt_loc;
 	struct aoac_report wowlan_aoac_rpt;
+	u8		wowlan_ips_mode;
 	u8		wowlan_power_mgmt;
 	u8		wowlan_lps_level;
 	#ifdef CONFIG_LPS_1T1R
@@ -570,6 +631,9 @@ struct pwrctrl_priv {
 	u32    wowlan_war_offload_mdns_rsp_cur_size;
 #endif /* CONFIG_OFFLOAD_MDNS_V4 || CONFIG_OFFLOAD_MDNS_V6 */    
 #endif /* CONFIG_WAR_OFFLOAD */	
+#ifdef CONFIG_MDNS_OFFLOAD
+	struct rtw_mdns_ofld_info mdns_ofld_info;
+#endif
 #endif /* CONFIG_WOWLAN */
 	_timer	pwr_state_check_timer;
 	int		pwr_state_check_interval;
@@ -612,7 +676,7 @@ struct pwrctrl_priv {
 #endif
 #ifdef CONFIG_LPS_PG
 	struct rsvd_page_cache_t lpspg_info;
-#ifdef CONFIG_RTL8822C
+#if defined(CONFIG_RTL8822C) || defined(CONFIG_RTL8822E)
 	struct rsvd_page_cache_t lpspg_dpk_info;
 	struct rsvd_page_cache_t lpspg_iqk_info;
 #endif
@@ -652,6 +716,10 @@ struct pwrctrl_priv {
 #define rtw_set_pwr_state_check_timer(pwrctl) \
 	_rtw_set_pwr_state_check_timer((pwrctl), (pwrctl)->pwr_state_check_interval)
 
+#ifdef CONFIG_GPIO_WAKEUP
+void rtw_set_gpio_dft_lvl(_adapter *adapter);
+#endif
+
 extern void rtw_init_pwrctrl_priv(_adapter *adapter);
 extern void rtw_free_pwrctrl_priv(_adapter *adapter);
 
@@ -668,6 +736,7 @@ extern s32 rtw_register_evt_alive(PADAPTER padapter);
 extern void rtw_unregister_evt_alive(PADAPTER padapter);
 extern void cpwm_int_hdl(PADAPTER padapter, struct reportpwrstate_parm *preportpwrstate);
 extern void LPS_Leave_check(PADAPTER padapter);
+void rtw_set_lps_lclk(_adapter *padapter, u8 enable);
 #endif
 
 extern void LeaveAllPowerSaveMode(PADAPTER Adapter);
@@ -703,7 +772,11 @@ void traffic_check_for_leave_lps_by_tp(PADAPTER padapter, u8 tx, struct sta_info
 void traffic_check_for_leave_lps(PADAPTER padapter, u8 tx, u32 tx_packets);
 #endif /*CONFIG_CHECK_LEAVE_LPS*/
 void rtw_set_ps_mode(PADAPTER padapter, u8 ps_mode, u8 smart_ps, u8 bcn_ant_mode, const char *msg);
+#ifdef CONFIG_FWLPS_IN_IPS
 void rtw_set_fw_in_ips_mode(PADAPTER padapter, u8 enable);
+u8 rtw_fw_ips_init(_adapter *padapter);
+u8 rtw_fw_ips_deinit(_adapter *padapter);
+#endif /* CONFIG_FWLPS_IN_IPS */
 u8 rtw_set_rpwm(_adapter *padapter, u8 val8);
 #ifdef CONFIG_WOWLAN
 void rtw_wow_lps_level_decide(_adapter *adapter, u8 wow_en);
@@ -729,6 +802,12 @@ void rtw_unregister_early_suspend(struct pwrctrl_priv *pwrpriv);
 #endif /* CONFIG_HAS_EARLYSUSPEND || CONFIG_ANDROID_POWER */
 
 u8 rtw_interface_ps_func(_adapter *padapter, HAL_INTF_PS_FUNC efunc_id, u8 *val);
+#ifdef CONFIG_FWLPS_IN_IPS
+BOOLEAN rtw_is_fw_ips_mode(_adapter *padapter);
+#ifdef CONFIG_LPS_LCLK
+BOOLEAN rtw_is_fw_ips_lclk_mode(_adapter *padapter);
+#endif /* CONFIG_LPS_LCLK */
+#endif /* CONFIG_FWLPS_IN_IPS */
 void rtw_set_ips_deny(_adapter *padapter, u32 ms);
 int _rtw_pwr_wakeup(_adapter *padapter, u32 ips_deffer_ms, const char *caller);
 #define rtw_pwr_wakeup(adapter) _rtw_pwr_wakeup(adapter, RTW_PWR_STATE_CHK_INTERVAL, __FUNCTION__)
@@ -741,6 +820,7 @@ int rtw_pm_set_lps_1t1r(_adapter *padapter, u8 en);
 #endif
 void rtw_set_lps_deny(_adapter *adapter, u32 ms);
 #ifdef CONFIG_WOWLAN
+int rtw_pm_set_wow_ips(_adapter *padapter, u8 mode);
 int rtw_pm_set_wow_lps(_adapter *padapter, u8 mode);
 int rtw_pm_set_wow_lps_level(_adapter *padapter, u8 level);
 #ifdef CONFIG_LPS_1T1R
@@ -759,7 +839,11 @@ bool rtw_wowlan_parser_pattern_cmd(u8 *input, char *pattern,
 				int *pattern_len, char *bit_mask);
 void rtw_wow_pattern_sw_reset(_adapter *adapter);
 u8 rtw_set_default_pattern(_adapter *adapter);
-void rtw_wow_pattern_sw_dump(_adapter *adapter);
+void rtw_fill_pattern_ipmac(_adapter *adapter);
+void rtw_wow_pattern_sw_dump(struct seq_file *m, _adapter *padapter);
+s8 rtw_find_wow_pattern_by_name(struct pwrctrl_priv *pwrpriv,
+				const char *pattern_name);
+u8 rtw_delete_wow_pattern_by_index(struct pwrctrl_priv *pwrpriv, u8 index);
 #ifdef CONFIG_WAR_OFFLOAD
 #if defined(CONFIG_OFFLOAD_MDNS_V4) || defined(CONFIG_OFFLOAD_MDNS_V6)
 void rtw_wow_war_mdns_dump_buf(struct seq_file *m, u8 *title, u8 *buf, u32 len);

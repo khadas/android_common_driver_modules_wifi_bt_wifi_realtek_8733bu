@@ -471,11 +471,6 @@ void halrf_tssi_set_efuse_de_8733b(void *dm_void, u8 path)
 			tmp = phydm_get_tssi_trim_de(dm, RF_PATH_A);
 			RF_DBG(dm, DBG_RF_TX_PWR_TRACK, "[RF][TSSI]tmp = 0x%x\n", tmp);
 
-			if (tmp > 127)
-				tmp = 127;
-			else if (tmp < -128)
-				tmp = -128;
-
 			tmp = tmp & 0xff;
 			odm_set_bb_reg(dm, R_0x4334, 0x0FF00000, tmp);
 			odm_set_bb_reg(dm, R_0x43b0, 0x000000FF, tmp);
@@ -486,11 +481,6 @@ void halrf_tssi_set_efuse_de_8733b(void *dm_void, u8 path)
 		} else {
 			tmp = phydm_get_tssi_trim_de(dm, RF_PATH_B);
 			RF_DBG(dm, DBG_RF_TX_PWR_TRACK, "[RF][TSSI]tmp = 0x%x\n", tmp);
-
-			if (tmp > 127)
-				tmp = 127;
-			else if (tmp < -128)
-				tmp = -128;
 
 			tmp = tmp & 0xff;
 			odm_set_bb_reg(dm, R_0x4344, 0x0FF00000, tmp);
@@ -522,10 +512,6 @@ void halrf_tssi_set_efuse_de_8733b(void *dm_void, u8 path)
 
 		tmp = efuse + phydm_get_tssi_trim_de(dm, path) ;
 
-		if (tmp > 127)
-			tmp = 127;
-		else if (tmp < -128)
-			tmp = -128;
 		
 		tmp = tmp & 0xff;
 		//tssi->tssi_de = tmp & 0xff;
@@ -539,10 +525,6 @@ void halrf_tssi_set_efuse_de_8733b(void *dm_void, u8 path)
 
 		tmp = efuse + phydm_get_tssi_trim_de(dm, path) ;
 
-		if (tmp > 127)
-			tmp = 127;
-		else if (tmp < -128)
-			tmp = -128;
 
 		tmp = tmp & 0xff;
 		//tssi->tssi_de = tmp & 0xff;
@@ -751,7 +733,8 @@ void _halrf_tssi_set_powerlevel_8733b(void *dm_void, s16 power_offset,u8 path)
 
 	if(path == RF_PATH_B && channel > 14)
 		return;
-
+	if(channel == 0)
+		return;
 	for (i = 0; i < 20; i++) {  //ODM_MGN_MCS7 = 0x87,tssi_rate = 19
 		rate = _halrf_tssi_rate_to_driver_rate_8733b(dm, i);
 		db_temp = (s32)phydm_get_tx_power_mdbm(dm, path, rate, bandwidth, channel);
@@ -1397,8 +1380,9 @@ void _halrf_set_power_base_8733b(void *dm_void, u8 path)
 	RF_DBG(dm, DBG_RF_TX_PWR_TRACK,
 		"[RF][TSSI] current_path = %d, txagc_offset[0] = 0x%x\n",
 		path, tssi->txagc_offset_thermaltrack[path]);
-	if ((!(dm->rfe_type <= 2 ||
-		dm->rfe_type == 4 || dm->rfe_type == 9))) {
+	if (!(dm->rfe_type <= 2 ||
+		dm->rfe_type == 4 || dm->rfe_type == 9
+		|| dm->rfe_type == 13)) {
 		/*if not only one path, do another pathK*/
 		poll_cnt = 0;
 		path = ~path & 0x1;

@@ -1,0 +1,66 @@
+diff --git a/rtl8733BU/include/ieee80211.h b/rtl8733BU/include/ieee80211.h
+index 8df1fa3..2aa7d82 100755
+--- a/rtl8733BU/include/ieee80211.h
++++ b/rtl8733BU/include/ieee80211.h
+@@ -342,7 +342,7 @@ typedef struct ieee_param {
+ 		struct {
+ 			u32 len;
+ 			u8 reserved[32];
+-			u8 data[0];
++			u8 data[];
+ 		} wpa_ie;
+ 		struct {
+ 			int command;
+@@ -355,7 +355,7 @@ typedef struct ieee_param {
+ 			u8 idx;
+ 			u8 seq[8]; /* sequence counter (set: RX, get: TX) */
+ 			u16 key_len;
+-			u8 key[0];
++			u8 key[];
+ 		} crypt;
+ #ifdef CONFIG_AP_MODE
+ 		struct {
+@@ -367,7 +367,7 @@ typedef struct ieee_param {
+ 		} add_sta;
+ 		struct {
+ 			u8	reserved[2];/* for set max_num_sta */
+-			u8	buf[0];
++			u8	buf[];
+ 		} bcn_ie;
+ #endif
+ 
+@@ -1195,7 +1195,7 @@ struct ieee80211_info_element_hdr {
+ struct ieee80211_info_element {
+ 	u8 id;
+ 	u8 len;
+-	u8 data[0];
++	u8 data[];
+ } __attribute__((packed));
+ #endif
+ 
+diff --git a/rtl8733BU/include/rtw_mlme_ext.h b/rtl8733BU/include/rtw_mlme_ext.h
+index bccb0c9..b8c86ef 100755
+--- a/rtl8733BU/include/rtw_mlme_ext.h
++++ b/rtl8733BU/include/rtw_mlme_ext.h
+@@ -306,7 +306,7 @@ enum disconnect_type {
+ #if defined(CONFIG_ATMEL_RC_PATCH)
+ 	#define RTW_SCAN_NUM_OF_CH 2
+ 	#define RTW_BACK_OP_CH_MS 200
+-#elseif defined(CONFIG_CUSTOMER_EZVIZ_CHIME2)
++#elif defined(CONFIG_CUSTOMER_EZVIZ_CHIME2)
+ 	#define RTW_SCAN_NUM_OF_CH 1
+ 	#define RTW_BACK_OP_CH_MS 200
+ #else
+diff --git a/rtl8733BU/os_dep/linux/ioctl_mp.c b/rtl8733BU/os_dep/linux/ioctl_mp.c
+index f5f0a71..f0de5a3 100755
+--- a/rtl8733BU/os_dep/linux/ioctl_mp.c
++++ b/rtl8733BU/os_dep/linux/ioctl_mp.c
+@@ -2090,7 +2090,7 @@ int rtw_mp_get_tsside(struct net_device *dev,
+ 		pextra = pout_str_buf;
+ 		while ((token = strsep (&pextra,".")) != NULL) {
+ 			tmp[idx] = token;
+-			RTW_INFO("%s() token %d = %s strlen =%ld\n", __func__,
++			RTW_INFO("%s() token %d = %s strlen =%zu\n", __func__,
+ 				idx, tmp[idx], strlen(tmp[idx]));
+ 			idx++;
+ 		}
