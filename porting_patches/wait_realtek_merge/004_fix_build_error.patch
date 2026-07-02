@@ -1,0 +1,19 @@
+diff --git a/rtl8733BU/BUILD.bazel b/rtl8733BU/BUILD.bazel
+index 0fc9553..b440109 100644
+--- a/rtl8733BU/BUILD.bazel
++++ b/rtl8733BU/BUILD.bazel
+@@ -1,6 +1,4 @@
+-load("@kleaf//build/kernel/kleaf:kernel.bzl", "ddk_module")
+-load("//build/kernel/kleaf:kernel.bzl", "ddk_headers")
+-
++load("//build/kernel/kleaf:kernel.bzl", "ddk_headers", "ddk_module")
+ 
+ filegroup(
+     name = "driver_files",
+@@ -306,4 +304,4 @@ ddk_module(
+     "//common:all_headers",
+ ],
+     visibility = ["//visibility:public"],
+-)
+\ No newline at end of file
++)
